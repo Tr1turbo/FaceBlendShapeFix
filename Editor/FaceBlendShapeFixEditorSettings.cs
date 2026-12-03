@@ -1,3 +1,4 @@
+using System;
 using UnityEditor;
 using UnityEngine;
 
@@ -12,10 +13,17 @@ namespace Triturbo.FaceBlendShapeFix
         private const float DefaultBlendDataScrollHeight = 240f;
         internal const float MinimumBlendDataScrollHeight = 64f;
 
+        internal static event Action<bool> PassivePreviewEnabledChanged;
+
         internal static bool PassivePreviewEnabled
         {
             get => EditorPrefs.GetBool(PassivePreviewPrefKey, true);
-            set => EditorPrefs.SetBool(PassivePreviewPrefKey, value);
+            set
+            {
+                if (value == PassivePreviewEnabled) return;
+                EditorPrefs.SetBool(PassivePreviewPrefKey, value);
+                PassivePreviewEnabledChanged?.Invoke(value);
+            }
         }
 
         internal static bool DiagnosticsLoggingEnabled

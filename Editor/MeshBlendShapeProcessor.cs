@@ -1,455 +1,367 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Threading.Tasks;
 using Triturbo.FaceBlendShapeFix.Runtime;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
 namespace Triturbo.FaceBlendShapeFix
 {
-    /// <summary>
-    /// Provides utilities for building combined blend-shape delta buffers while honoring split left/right weights.
-    /// </summary>
     internal static class MeshBlendShapeProcessor
     {
+        private sealed class Deltas
+        {
+            public readonly Vector3[] Vertices;
+            public readonly Vector3[] Normals;
+            public readonly Vector3[] Tangents;
+
+            public Deltas(int count)
+            {
+                Vertices = new Vector3[count];
+                Normals = new Vector3[count];
+                Tangents = new Vector3[count];
+            }
+
+            public bool HasDelta()
+            {
+                for (int i = 0; i < Vertices.Length; i++)
+                {
+                    if (!Vertices[i].Equals(Vector3.zero) || !Normals[i].Equals(Vector3.zero) ||
+                        !Tangents[i].Equals(Vector3.zero)) return true;
+                }
+                return false;
+            }
+        }
+
+        private sealed class SparseSourceShape
+        {
+            public readonly int[] Indices;
+            public readonly Vector3[] Vertices;
+            public readonly Vector3[] Normals;
+            public readonly Vector3[] Tangents;
+
+            public SparseSourceShape(int[] indices, Vector3[] vertices, Vector3[] normals, Vector3[] tangents)
+            {
+                Indices = indices;
+                Vertices = vertices;
+                Normals = normals;
+                Tangents = tangents;
+            }
+        }
+
+        private sealed class SideMask
+        {
+            public readonly float[] Left;
+            public readonly float[] Right;
+
+            public SideMask(int count)
+            {
+                Left = new float[count];
+                Right = new float[count];
+            }
+        }
+
+        private sealed class Scratch
+        {
+            public Deltas Frame;
+            public Vector3[] Positions;
+        }
+
         public static Mesh BakeCorrectedShapes(FaceBlendShapeFixComponent component)
         {
-            var smr = component.TargetRenderer;
-            if (smr == null || smr.sharedMesh == null)
+            var renderer = component != null ? component.TargetRenderer : null;
+            return renderer == null ? null : BakeCorrectedShapes(renderer.sharedMesh, renderer, new[] { component });
+        }
+
+        public static Mesh BakeCorrectedShapes(Mesh sourceMesh, SkinnedMeshRenderer weightSource,
+            IReadOnlyList<FaceBlendShapeFixComponent> components,
+            IReadOnlyDictionary<FaceBlendShapeFixComponent, string> excludedTargetNames = null,
+            Dictionary<int, float> inverseSourceWeights = null)
+        {
+            return BakeCorrectedShapes(sourceMesh, BlendShapeFixPlan.Resolve(sourceMesh, weightSource, components,
+                excludedTargetNames, inverseSourceWeights: inverseSourceWeights));
+        }
+
+        internal static Mesh BakeCorrectedShapes(Mesh sourceMesh, BlendShapeFixPlan plan)
+        {
+            var scratch = new Scratch();
+            Mesh baked = null;
+            try
             {
-                return null;
+                foreach (var stage in plan.Stages)
+                {
+                    var next = BakeComponent(baked != null ? baked : sourceMesh, stage, plan.Weights, scratch);
+                    if (next == null) continue;
+                    if (baked != null) Object.DestroyImmediate(baked);
+                    baked = next;
+                }
+                return baked;
+            }
+            catch
+            {
+                if (baked != null) Object.DestroyImmediate(baked);
+                throw;
+            }
+        }
+
+        private static Mesh BakeComponent(Mesh source, Dictionary<int, BlendShapeFixPlan.StageTarget> targets,
+            Dictionary<int, float> weights, Scratch scratch)
+        {
+            if (targets.Count == 0) return null;
+
+            int vertexCount = source.vertexCount;
+            int shapeCount = source.blendShapeCount;
+
+            // 1. Collect unique active source shapes and split smoothWidths needed by this stage.
+            var neededSources = new HashSet<int>();
+            var neededWidths = new HashSet<float>();
+            var targetList = new List<(int Shape, BlendShapeFixPlan.StageTarget Target)>(targets.Count);
+            foreach (var pair in targets)
+            {
+                targetList.Add((pair.Key, pair.Value));
+                foreach (var (index, smoothWidth, sides, inverse) in pair.Value.Entries)
+                {
+                    float intensity = inverse ? -weights[index] : 100f;
+                    if (Mathf.Approximately(intensity, 0f)) continue;
+                    neededSources.Add(index);
+                    if (sides.x != sides.y) neededWidths.Add(smoothWidth);
+                }
             }
 
-            Mesh oldMesh = smr.sharedMesh;
-            Mesh newMesh = Object.Instantiate(oldMesh);
-            newMesh.name = oldMesh.name;
-            newMesh.ClearBlendShapes();
-            var definitionLookup = BuildDefinitionLookup(component.m_BlendShapeDefinitions);
-            
-            for (int i = 0; i < oldMesh.blendShapeCount; i++)
+            // 2. Read each unique active source shape ONCE and compact to non-zero vertices.
+            var sourceCache = new Dictionary<int, SparseSourceShape>(neededSources.Count);
+            if (neededSources.Count > 0)
             {
-                string name = oldMesh.GetBlendShapeName(i);
-                TargetShape targetShape = component.m_TargetShapes.FirstOrDefault(ts => ts.m_TargetShapeName == name);
-                if (targetShape != null)
+                var frame = scratch.Frame ??= new Deltas(vertexCount);
+                foreach (int srcIndex in neededSources)
                 {
-                    Vector3[] inverseVertices;
-                    Vector3[] inverseNormals;
-                    Vector3[] inverseTangents;
-                    Vector3[] additiveVertices;
-                    Vector3[] additiveNormals;
-                    Vector3[] additiveTangents;
-                    (inverseVertices, inverseNormals, inverseTangents, additiveVertices, additiveNormals, additiveTangents) =
-                        GetCombinedBlendShapes(smr, targetShape, definitionLookup, component.m_SmoothWidth);
-                    
-                    int frameCount = oldMesh.GetBlendShapeFrameCount(i);
-                    for (int f = 0; f < frameCount; f++)
+                    int last = source.GetBlendShapeFrameCount(srcIndex) - 1;
+                    if (last < 0) continue;
+                    source.GetBlendShapeFrameVertices(srcIndex, last, frame.Vertices, frame.Normals, frame.Tangents);
+                    sourceCache[srcIndex] = CompactSourceShape(frame, vertexCount);
+                }
+            }
+
+            // 3. Precompute L/R side masks ONCE per distinct smoothWidth.
+            var maskCache = new Dictionary<float, SideMask>(neededWidths.Count);
+            if (neededWidths.Count > 0)
+            {
+                scratch.Positions ??= source.vertices;
+                var positions = scratch.Positions;
+                foreach (float width in neededWidths)
+                {
+                    var mask = new SideMask(vertexCount);
+                    for (int i = 0; i < vertexCount; i++)
                     {
-                        float weight = oldMesh.GetBlendShapeFrameWeight(i, f);
-                        Vector3[] deltaVertices = new Vector3[oldMesh.vertexCount];
-                        Vector3[] deltaNormals = new Vector3[oldMesh.vertexCount];
-                        Vector3[] deltaTangents = new Vector3[oldMesh.vertexCount];
-                        oldMesh.GetBlendShapeFrameVertices(i, f, deltaVertices, deltaNormals, deltaTangents);
-                        for (int j = 0; j < oldMesh.vertexCount; j++)
-                        {
-                            deltaVertices[j] *= targetShape.m_Weight;
-                            deltaNormals[j] *= targetShape.m_Weight;
-                            deltaTangents[j] *= targetShape.m_Weight;
-                            
-                            deltaVertices[j] -= inverseVertices[j] * weight / 100f;
-                            deltaNormals[j] -= inverseNormals[j] * weight / 100f;
-                            deltaTangents[j] -= inverseTangents[j] * weight / 100f;
-
-                            deltaVertices[j] += additiveVertices[j] * weight / 100f;
-                            deltaNormals[j] += additiveNormals[j] * weight / 100f;
-                            deltaTangents[j] += additiveTangents[j] * weight / 100f;
-                        }
-                        newMesh.AddBlendShapeFrame(name, weight, deltaVertices, deltaNormals, deltaTangents);
+                        var (l, r) = CalculateSideFactor(positions[i].x, width);
+                        mask.Left[i] = l;
+                        mask.Right[i] = r;
                     }
-                }
-                else
-                {
-                    int frameCount = oldMesh.GetBlendShapeFrameCount(i);
-                    for (int f = 0; f < frameCount; f++)
-                    {
-                        float weight = oldMesh.GetBlendShapeFrameWeight(i, f);
-                        Vector3[] deltaVertices = new Vector3[oldMesh.vertexCount];
-                        Vector3[] deltaNormals = new Vector3[oldMesh.vertexCount];
-                        Vector3[] deltaTangents = new Vector3[oldMesh.vertexCount];
-                        oldMesh.GetBlendShapeFrameVertices(i, f, deltaVertices, deltaNormals, deltaTangents);
-                        newMesh.AddBlendShapeFrame(name, weight, deltaVertices, deltaNormals, deltaTangents);
-                    }
-                }
-                
-            }
-            return newMesh;
-        }
-        
-        
-        
-        private static readonly Vector3[] s_Empty = Array.Empty<Vector3>();
-        
-        // Builds combined delta buffers for every referenced blend shape while honoring left/right splits.
-        public static (Vector3[], Vector3[], Vector3[], Vector3[], Vector3[], Vector3[]) GetCombinedBlendShapes(
-            SkinnedMeshRenderer smr,
-            TargetShape targetShape,
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup,
-            float smoothWidth)
-        {
-            Mesh mesh = smr != null ? smr.sharedMesh : null;
-            if (mesh == null)
-            {
-                return (s_Empty, s_Empty, s_Empty, s_Empty, s_Empty, s_Empty);
-            }
-
-            int vertexCount = mesh.vertexCount;
-            if (vertexCount == 0)
-            {
-                return (s_Empty, s_Empty, s_Empty, s_Empty, s_Empty, s_Empty);
-            }
-
-            bool useGlobalDefinitions = targetShape != null && targetShape.m_UseGlobalDefinitions;
-            ShapeType targetShapeType = targetShape != null ? targetShape.m_TargetShapeType : ShapeType.BothEyes;
-
-            Vector3[] inverseDeltaVertices = new Vector3[vertexCount];
-            Vector3[] inverseDeltaNormals = new Vector3[vertexCount];
-            Vector3[] inverseDeltaTangents = new Vector3[vertexCount];
-            
-            Vector3[] additiveDeltaVertices = new Vector3[vertexCount];
-            Vector3[] additiveDeltaNormals = new Vector3[vertexCount];
-            Vector3[] additiveDeltaTangents = new Vector3[vertexCount];
-
-            Vector3[] vertices = mesh.vertices;
-
-            
-            //Reset Blend
-            var blendDataArray = targetShape?.GetBlendData(definitionLookup);
-            if (blendDataArray != null && blendDataArray.Count > 0)
-            {
-                AccumulateBlendDataList(mesh, smr, blendDataArray, useGlobalDefinitions, targetShapeType,
-                    definitionLookup, vertices, inverseDeltaVertices, inverseDeltaNormals, inverseDeltaTangents, smoothWidth);
-            }
-
-
-            //Additive Blend
-            var additionalBlendData = targetShape?.m_AdditiveBlendData;
-            if (additionalBlendData != null && additionalBlendData.Length > 0)
-            {
-                AccumulateAdditiveBlendDataList(mesh, smr, additionalBlendData,
-                    vertices, additiveDeltaVertices, additiveDeltaNormals, additiveDeltaTangents, smoothWidth);
-            }
-
-            return (inverseDeltaVertices, inverseDeltaNormals, inverseDeltaTangents,
-                additiveDeltaVertices, additiveDeltaNormals, additiveDeltaTangents);
-        }
-
-        private static void AccumulateBlendDataList(
-            Mesh mesh,
-            SkinnedMeshRenderer smr,
-            IEnumerable<BlendData> blendDataArray,
-            bool useGlobalDefinitions,
-            ShapeType targetShapeType,
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup,
-            Vector3[] vertices,
-            Vector3[] totalDeltaVertices,
-            Vector3[] totalDeltaNormals,
-            Vector3[] totalDeltaTangents,
-            float smoothWidth)
-        {
-            if (mesh == null || smr == null || blendDataArray == null)
-            {
-                return;
-            }
-
-            foreach (var data in blendDataArray)
-            {
-                if (data == null)
-                {
-                    continue;
-                }
-
-                int shapeIndex = mesh.GetBlendShapeIndex(data.m_TargetShapeName);
-                if (shapeIndex < 0)
-                {
-                    continue;
-                }
-
-                float smrWeight = smr.GetBlendShapeWeight(shapeIndex);
-                if (Mathf.Approximately(smrWeight, 0f))
-                {
-                    continue;
-                }
-
-                int frameCount = mesh.GetBlendShapeFrameCount(shapeIndex);
-                if (frameCount == 0)
-                {
-                    continue;
-                }
-
-                BlendShapeDefinition definition = null;
-                bool useGlobalForEntry = useGlobalDefinitions &&
-                                         definitionLookup != null &&
-                                         !string.IsNullOrEmpty(data.m_TargetShapeName) &&
-                                         definitionLookup.TryGetValue(data.m_TargetShapeName, out definition);
-
-                if (frameCount > 1)
-                {
-                    // AccumulateMultiFrame(mesh, shapeIndex, smrWeight, data, vertices,
-                    //     totalDeltaVertices, totalDeltaNormals, totalDeltaTangents,
-                    //     useGlobalForEntry, targetShapeType, definition, definitionLookup);
-
-                    AccumulateSingleFrame(mesh, shapeIndex, smrWeight, data, vertices,
-                        totalDeltaVertices, totalDeltaNormals, totalDeltaTangents, smoothWidth, frameCount-1);
-                }
-                else
-                {
-                    AccumulateSingleFrame(mesh, shapeIndex, smrWeight, data, vertices,
-                        totalDeltaVertices, totalDeltaNormals, totalDeltaTangents, smoothWidth);
+                    maskCache[width] = mask;
                 }
             }
-        }
-        
-        
-        private static void AccumulateAdditiveBlendDataList(
-            Mesh mesh,
-            SkinnedMeshRenderer smr,
-            IEnumerable<BlendData> blendDataArray,
-            Vector3[] vertices,
-            Vector3[] totalDeltaVertices,
-            Vector3[] totalDeltaNormals,
-            Vector3[] totalDeltaTangents,
-            float smoothWidth)
-        {
-            if (mesh == null || smr == null || blendDataArray == null)
+
+            // 4. Accumulate all target corrections in parallel across CPU cores.
+            var corrections = new Deltas[targetList.Count];
+            var hasAnyModify = false;
+            if (targetList.Count == 1)
             {
-                return;
+                corrections[0] = AccumulateTarget(targetList[0].Target, weights, sourceCache, maskCache, vertexCount);
+            }
+            else if (targetList.Count > 1)
+            {
+                Parallel.For(0, targetList.Count, t =>
+                {
+                    corrections[t] = AccumulateTarget(targetList[t].Target, weights, sourceCache, maskCache, vertexCount);
+                });
             }
 
-            foreach (var data in blendDataArray)
+            var correctionByShape = new Dictionary<int, (float Scale, Deltas Correction)>(targetList.Count);
+            for (int t = 0; t < targetList.Count; t++)
             {
-                if (data == null)
+                var (shape, target) = targetList[t];
+                var corr = corrections[t];
+                bool modify = corr != null || !Mathf.Approximately(target.Scale, 1f);
+                if (modify)
                 {
-                    continue;
+                    hasAnyModify = true;
+                    correctionByShape[shape] = (target.Scale, corr);
                 }
+            }
 
-                int shapeIndex = mesh.GetBlendShapeIndex(data.m_TargetShapeName);
-                if (shapeIndex < 0)
+            if (!hasAnyModify) return null;
+
+            // 5. Write output mesh on the main thread.
+            Mesh output = null;
+            try
+            {
+                output = Object.Instantiate(source);
+                output.name = source.name;
+                output.ClearBlendShapes();
+                var frame = scratch.Frame ??= new Deltas(vertexCount);
+                for (int shape = 0; shape < shapeCount; shape++)
                 {
-                    continue;
+                    string name = source.GetBlendShapeName(shape);
+                    if (correctionByShape.TryGetValue(shape, out var edit))
+                        WriteShape(source, shape, name, output, frame, edit.Scale, edit.Correction);
+                    else
+                        WriteShape(source, shape, name, output, frame, 1f, null);
                 }
-                
-                int frameCount = mesh.GetBlendShapeFrameCount(shapeIndex);
-                if (frameCount == 0)
-                {
-                    continue;
-                }
-                AccumulateSingleFrame(mesh, shapeIndex, 100f, data, vertices,
-                    totalDeltaVertices, totalDeltaNormals, totalDeltaTangents, smoothWidth, frameCount-1);
-  
+                return output;
+            }
+            catch
+            {
+                if (output != null) Object.DestroyImmediate(output);
+                throw;
             }
         }
 
-        // Samples single frame shapes and pushes their deltas into the accumulator using per-vertex weights.
-        private static void AccumulateSingleFrame(
-            Mesh mesh,
-            int shapeIndex,
-            float intensity, // [0, 100]
-            BlendData data,
-            Vector3[] vertices,
-            Vector3[] totalDeltaVertices,
-            Vector3[] totalDeltaNormals,
-            Vector3[] totalDeltaTangents,
-            float smoothWidth,
-            int targetFrame = 0)
+        private static SparseSourceShape CompactSourceShape(Deltas frame, int vertexCount)
         {
-            int vertexCount = mesh.vertexCount;
-
-            Vector3[] deltaVertices = new Vector3[vertexCount];
-            Vector3[] deltaNormals = new Vector3[vertexCount];
-            Vector3[] deltaTangents = new Vector3[vertexCount];
-
-            mesh.GetBlendShapeFrameVertices(shapeIndex, targetFrame, deltaVertices, deltaNormals, deltaTangents);
-
+            var fv = frame.Vertices;
+            var fn = frame.Normals;
+            var ft = frame.Tangents;
+            int nonZero = 0;
             for (int i = 0; i < vertexCount; i++)
             {
-                float vertexWeight = ResolveVertexWeight(intensity, data, vertices[i].x, smoothWidth);
-                if (Mathf.Approximately(vertexWeight, 0f))
-                {
+                if (!fv[i].Equals(Vector3.zero) || !fn[i].Equals(Vector3.zero) || !ft[i].Equals(Vector3.zero))
+                    nonZero++;
+            }
+
+            var indices = new int[nonZero];
+            var v = new Vector3[nonZero];
+            var n = new Vector3[nonZero];
+            var t = new Vector3[nonZero];
+            int dst = 0;
+            for (int i = 0; i < vertexCount; i++)
+            {
+                if (fv[i].Equals(Vector3.zero) && fn[i].Equals(Vector3.zero) && ft[i].Equals(Vector3.zero))
                     continue;
-                }
-                float multiplier = vertexWeight / 100f;
-                totalDeltaVertices[i] += deltaVertices[i] * multiplier;
-                totalDeltaNormals[i] += deltaNormals[i] * multiplier;
-                totalDeltaTangents[i] += deltaTangents[i] * multiplier;
+                indices[dst] = i;
+                v[dst] = fv[i];
+                n[dst] = fn[i];
+                t[dst] = ft[i];
+                dst++;
             }
+
+            return new SparseSourceShape(indices, v, n, t);
         }
 
-        // Interpolates multi-frame shapes at the active weight and applies split scaling per vertex.
-        private static void AccumulateMultiFrame(
-            Mesh mesh,
-            int shapeIndex,
-            float smrWeight,
-            BlendData data,
-            Vector3[] vertices,
-            Vector3[] totalDeltaVertices,
-            Vector3[] totalDeltaNormals,
-            Vector3[] totalDeltaTangents,
-            bool useGlobalDefinitions,
-            ShapeType targetShapeType,
-            BlendShapeDefinition definition,
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup,
-            float smoothWidth)
+        private static Deltas AccumulateTarget(
+            BlendShapeFixPlan.StageTarget target,
+            Dictionary<int, float> weights,
+            Dictionary<int, SparseSourceShape> sourceCache,
+            Dictionary<float, SideMask> maskCache,
+            int vertexCount)
         {
-            float normalizedAverage = useGlobalDefinitions && definition != null
-                ? ResolveGlobalAverageWeight(definition, targetShapeType)
-                : data.m_Weight;
-            
-            float averagedWeight = smrWeight * normalizedAverage;
-            if (Mathf.Approximately(averagedWeight, 0f))
+            Deltas correction = null;
+            foreach (var (index, smoothWidth, sides, inverse) in target.Entries)
             {
-                return;
+                float intensity = inverse ? -weights[index] : 100f;
+                if (Mathf.Approximately(intensity, 0f)) continue;
+                if (!sourceCache.TryGetValue(index, out var src) || src.Indices.Length == 0) continue;
+
+                correction ??= new Deltas(vertexCount);
+                var cv = correction.Vertices;
+                var cn = correction.Normals;
+                var ct = correction.Tangents;
+                var indices = src.Indices;
+                var sv = src.Vertices;
+                var sn = src.Normals;
+                var st = src.Tangents;
+                int len = indices.Length;
+                float left = sides.x, right = sides.y;
+                float scaleFactor = intensity / 100f;
+
+                if (left == right)
+                {
+                    float multiplier = left * scaleFactor;
+                    for (int k = 0; k < len; k++)
+                    {
+                        int idx = indices[k];
+                        cv[idx] += sv[k] * multiplier;
+                        cn[idx] += sn[k] * multiplier;
+                        ct[idx] += st[k] * multiplier;
+                    }
+                }
+                else
+                {
+                    var mask = maskCache[smoothWidth];
+                    var maskL = mask.Left;
+                    var maskR = mask.Right;
+                    for (int k = 0; k < len; k++)
+                    {
+                        int idx = indices[k];
+                        float multiplier = (left * maskL[idx] + right * maskR[idx]) * scaleFactor;
+                        cv[idx] += sv[k] * multiplier;
+                        cn[idx] += sn[k] * multiplier;
+                        ct[idx] += st[k] * multiplier;
+                    }
+                }
             }
-        
-            int frameCount = mesh.GetBlendShapeFrameCount(shapeIndex);
-            int lowerFrame = -1;
-            int upperFrame = -1;
-        
-            for (int f = 0; f < frameCount; f++)
-            {
-                float frameWeight = mesh.GetBlendShapeFrameWeight(shapeIndex, f);
-                if (frameWeight <= averagedWeight)
-                {
-                    lowerFrame = f;
-                }
-                if (frameWeight >= averagedWeight)
-                {
-                    upperFrame = f;
-                    break;
-                }
-            }
-        
-            if (lowerFrame < 0) lowerFrame = Math.Max(upperFrame, 0);
-            if (upperFrame < 0) upperFrame = lowerFrame;
-        
-            Vector3[] lowerVerts = new Vector3[mesh.vertexCount];
-            Vector3[] lowerNormals = new Vector3[mesh.vertexCount];
-            Vector3[] lowerTangents = new Vector3[mesh.vertexCount];
-        
-            Vector3[] upperVerts = new Vector3[mesh.vertexCount];
-            Vector3[] upperNormals = new Vector3[mesh.vertexCount];
-            Vector3[] upperTangents = new Vector3[mesh.vertexCount];
-        
-            mesh.GetBlendShapeFrameVertices(shapeIndex, lowerFrame, lowerVerts, lowerNormals, lowerTangents);
-            mesh.GetBlendShapeFrameVertices(shapeIndex, upperFrame, upperVerts, upperNormals, upperTangents);
-        
-            float lowerWeight = mesh.GetBlendShapeFrameWeight(shapeIndex, lowerFrame);
-            float upperWeight = mesh.GetBlendShapeFrameWeight(shapeIndex, upperFrame);
-            float denominator = upperWeight - lowerWeight;
-            float t = Mathf.Approximately(denominator, 0f)
-                ? 0f
-                : Mathf.Clamp01((averagedWeight - lowerWeight) / denominator);
-        
-            for (int i = 0; i < mesh.vertexCount; i++)
-            {
-                float vertexWeight = ResolveVertexWeight(
-                    smrWeight,
-                    data,
-                    vertices[i].x,
-                    smoothWidth);
-                if (Mathf.Approximately(vertexWeight, 0f))
-                {
-                    continue;
-                }
-        
-                float weightRatio = SafeDivide(vertexWeight, averagedWeight);
-                if (Mathf.Approximately(weightRatio, 0f))
-                {
-                    continue;
-                }
-        
-                Vector3 blendedVertex = Vector3.Lerp(lowerVerts[i], upperVerts[i], t);
-                Vector3 blendedNormal = Vector3.Lerp(lowerNormals[i], upperNormals[i], t);
-                Vector3 blendedTangent = Vector3.Lerp(lowerTangents[i], upperTangents[i], t);
-        
-                totalDeltaVertices[i] += blendedVertex * weightRatio;
-                totalDeltaNormals[i] += blendedNormal * weightRatio;
-                totalDeltaTangents[i] += blendedTangent * weightRatio;
-            }
+
+            return correction != null && correction.HasDelta() ? correction : null;
         }
 
-        // Calculates the effective weight for a vertex based on its X position and smooth width.
-        private static float ResolveVertexWeight(
-            float smrWeight,
-            BlendData data,
-            float vertexX,
-            float smoothWidth)
+        private static void WriteShape(Mesh source, int shape, string name, Mesh output, Deltas frame, float scale,
+            Deltas correction)
         {
-            if (data == null)
+            int count = source.GetBlendShapeFrameCount(shape);
+            var fv = frame.Vertices;
+            var fn = frame.Normals;
+            var ft = frame.Tangents;
+            for (int f = 0; f < count; f++)
             {
-                return 0f;
+                float weight = source.GetBlendShapeFrameWeight(shape, f);
+                source.GetBlendShapeFrameVertices(shape, f, fv, fn, ft);
+                if (scale != 1f || correction != null)
+                {
+                    float ratio = weight / 100f;
+                    var cv = correction?.Vertices;
+                    var cn = correction?.Normals;
+                    var ct = correction?.Tangents;
+                    for (int i = 0; i < fv.Length; i++)
+                    {
+                        fv[i] *= scale;
+                        fn[i] *= scale;
+                        ft[i] *= scale;
+                        if (cv == null) continue;
+                        fv[i] += cv[i] * ratio;
+                        fn[i] += cn[i] * ratio;
+                        ft[i] += ct[i] * ratio;
+                    }
+                }
+                output.AddBlendShapeFrame(name, weight, fv, fn, ft);
             }
-
-            float normalizedWeight;
-            if (data.m_SplitLeftRight)
-            {
-                var (leftFactor, rightFactor) = CalculateSideFactor(vertexX, smoothWidth);
-                normalizedWeight = data.m_LeftWeight * leftFactor + data.m_RightWeight * rightFactor;
-            }
-            else
-            {
-                normalizedWeight = data.m_Weight;
-            }
-
-            return smrWeight * Mathf.Clamp01(normalizedWeight);
         }
 
-        private static float ResolveGlobalDefinitionWeight(
-            BlendShapeDefinition definition,
-            ShapeType targetShapeType,
-            bool isLeft)
+        internal static bool TryResolveWeights(TargetShape target, BlendData entry, bool inverse,
+            IReadOnlyDictionary<string, BlendShapeDefinition> definitions, out float left, out float right)
         {
-            if (definition == null || definition.m_Protected)
+            var data = entry;
+            if (inverse && definitions != null && entry != null)
             {
-                return 0f;
+                string name = entry.m_TargetShapeName;
+                if (name == target.m_TargetShapeName) data = null;
+                else if (name != null && definitions.TryGetValue(name, out var definition))
+                {
+                    if (definition.m_Protected) data = null;
+                    else if (target.m_UseGlobalDefinitions) data = definition.ResolveBlendData(target.m_TargetShapeType);
+                }
             }
-
-            switch (targetShapeType)
-            {
-                case ShapeType.Mouth:
-                    return definition.m_MouthWeight;
-                case ShapeType.BothEyes:
-                    return isLeft ? definition.m_LeftEyeWeight : definition.m_RightEyeWeight;
-                case ShapeType.LeftEye:
-                    return isLeft ? definition.m_LeftEyeWeight : 0f;
-                case ShapeType.RightEye:
-                    return isLeft ? 0f : definition.m_RightEyeWeight;
-                default:
-                    return 0f;
-            }
+            return TryGetEffectiveWeights(data, out left, out right);
         }
 
-        private static float ResolveGlobalAverageWeight(BlendShapeDefinition definition, ShapeType targetShapeType)
+        internal static bool TryGetEffectiveWeights(BlendData data, out float leftWeight, out float rightWeight)
         {
-            if (definition == null || definition.m_Protected)
-            {
-                return 0f;
-            }
-
-            switch (targetShapeType)
-            {
-                case ShapeType.Mouth:
-                    return definition.m_MouthWeight;
-                case ShapeType.BothEyes:
-                    return (definition.m_LeftEyeWeight + definition.m_RightEyeWeight) * 0.5f;
-                case ShapeType.LeftEye:
-                    return definition.m_LeftEyeWeight;
-                case ShapeType.RightEye:
-                    return definition.m_RightEyeWeight;
-                default:
-                    return 0f;
-            }
+            leftWeight = rightWeight = 0f;
+            if (data == null) return false;
+            leftWeight = Mathf.Clamp01(data.m_SplitLeftRight ? data.m_LeftWeight : data.m_Weight);
+            rightWeight = Mathf.Clamp01(data.m_SplitLeftRight ? data.m_RightWeight : data.m_Weight);
+            return leftWeight > 0f || rightWeight > 0f;
         }
 
-        private static IReadOnlyDictionary<string, BlendShapeDefinition> BuildDefinitionLookup(
+        internal static IReadOnlyDictionary<string, BlendShapeDefinition> BuildDefinitionLookup(
             BlendShapeDefinition[] definitions)
         {
             if (definitions == null || definitions.Length == 0)
@@ -469,12 +381,6 @@ namespace Triturbo.FaceBlendShapeFix
             }
 
             return lookup;
-        }
-
-        // Avoids NaN/Inf by guarding division when the denominator is ~0.
-        private static float SafeDivide(float numerator, float denominator)
-        {
-            return Mathf.Approximately(denominator, 0f) ? 0f : numerator / denominator;
         }
 
         /// <summary>

@@ -1,171 +1,192 @@
-using System.Collections.Generic;
 using System.Diagnostics;
 using UnityEngine;
-using Object = UnityEngine.Object;
 
 namespace Triturbo.FaceBlendShapeFix
 {
     internal static class PreviewMeshBuilder
     {
-        private readonly struct SplitBuildStats
+        internal sealed class CompensateScratch
         {
-            public readonly int InverseSplitCount;
-            public readonly int AdditiveSplitCount;
+            private Mesh _cachedVertexMesh;
+            private Vector3[] _vertices;
+            private int _bufferVertexCount;
+            internal Vector3[] DeltaVertices;
+            internal Vector3[] DeltaNormals;
+            internal Vector3[] DeltaTangents;
+            internal Vector3[] LeftVertices;
+            internal Vector3[] LeftNormals;
+            internal Vector3[] LeftTangents;
+            internal Vector3[] RightVertices;
+            internal Vector3[] RightNormals;
+            internal Vector3[] RightTangents;
 
-            public SplitBuildStats(int inverseSplitCount, int additiveSplitCount)
+            internal Vector3[] GetVertices(Mesh source)
             {
-                InverseSplitCount = inverseSplitCount;
-                AdditiveSplitCount = additiveSplitCount;
-            }
-        }
-
-        private sealed class SplitBuffers
-        {
-            public readonly Vector3[] DeltaVertices;
-            public readonly Vector3[] DeltaNormals;
-            public readonly Vector3[] DeltaTangents;
-            public readonly Vector3[] LeftVertices;
-            public readonly Vector3[] LeftNormals;
-            public readonly Vector3[] LeftTangents;
-            public readonly Vector3[] RightVertices;
-            public readonly Vector3[] RightNormals;
-            public readonly Vector3[] RightTangents;
-
-            public SplitBuffers(int vertexCount)
-            {
-                DeltaVertices = new Vector3[vertexCount];
-                DeltaNormals = new Vector3[vertexCount];
-                DeltaTangents = new Vector3[vertexCount];
-                LeftVertices = new Vector3[vertexCount];
-                LeftNormals = new Vector3[vertexCount];
-                LeftTangents = new Vector3[vertexCount];
-                RightVertices = new Vector3[vertexCount];
-                RightNormals = new Vector3[vertexCount];
-                RightTangents = new Vector3[vertexCount];
-            }
-        }
-
-        public static Mesh BuildPreviewMesh(Mesh source, HashSet<string> inverseShapes, HashSet<string> additiveShapes, float smoothWidth)
-        {
-            if (source == null) return null;
-
-            Stopwatch stopwatch = Stopwatch.StartNew();
-            Mesh newMesh = Object.Instantiate(source);
-            newMesh.name = source.name + "_Preview";
-            SplitBuildStats stats = AppendPreviewShapesInternal(source, newMesh, inverseShapes, additiveShapes, smoothWidth);
-
-            stopwatch.Stop();
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Build preview mesh",
-                stopwatch.Elapsed.TotalMilliseconds,
-                $"mesh={source.name}, vertices={source.vertexCount}, sourceBlendShapes={source.blendShapeCount}, " +
-                $"inverseShapes={inverseShapes.Count}, additiveShapes={additiveShapes.Count}, " +
-                $"inverseSplits={stats.InverseSplitCount}, additiveSplits={stats.AdditiveSplitCount}",
-                thresholdMilliseconds: 4d);
-            return newMesh;
-        }
-
-        public static void AppendPreviewShapes(
-            Mesh source,
-            Mesh target,
-            HashSet<string> inverseShapes,
-            HashSet<string> additiveShapes,
-            float smoothWidth)
-        {
-            if (source == null || target == null)
-            {
-                return;
-            }
-
-            Stopwatch stopwatch = Stopwatch.StartNew();
-            SplitBuildStats stats = AppendPreviewShapesInternal(source, target, inverseShapes, additiveShapes, smoothWidth);
-            stopwatch.Stop();
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Add shape to preview mesh",
-                stopwatch.Elapsed.TotalMilliseconds,
-                $"mesh={source.name}, vertices={source.vertexCount}, sourceBlendShapes={source.blendShapeCount}, " +
-                $"inverseShapes={inverseShapes.Count}, additiveShapes={additiveShapes.Count}, " +
-                $"inverseSplits={stats.InverseSplitCount}, additiveSplits={stats.AdditiveSplitCount}",
-                thresholdMilliseconds: 4d);
-        }
-
-        private static SplitBuildStats AppendPreviewShapesInternal(
-            Mesh source,
-            Mesh target,
-            HashSet<string> inverseShapes,
-            HashSet<string> additiveShapes,
-            float smoothWidth)
-        {
-            Vector3[] sourceVertices = source.vertices;
-            var splitBuffers = new SplitBuffers(source.vertexCount);
-            int inverseSplitCount = 0;
-            int additiveSplitCount = 0;
-
-            for (int i = 0; i < source.blendShapeCount; i++)
-            {
-                string shapeName = source.GetBlendShapeName(i);
-
-                if (additiveShapes.Contains(shapeName))
+                if (!ReferenceEquals(_cachedVertexMesh, source) || _vertices == null || _vertices.Length != source.vertexCount)
                 {
-                    SplitBlendShape(source, target, sourceVertices, splitBuffers, i, smoothWidth, 1f, ".add");
-                    additiveSplitCount++;
+                    _cachedVertexMesh = source;
+                    _vertices = source.vertices;
+                }
+                return _vertices;
+            }
+
+            internal void EnsureBuffers(int vertexCount, bool needLeft, bool needRight)
+            {
+                if (_bufferVertexCount != vertexCount || DeltaVertices == null)
+                {
+                    _bufferVertexCount = vertexCount;
+                    DeltaVertices = new Vector3[vertexCount];
+                    DeltaNormals = new Vector3[vertexCount];
+                    DeltaTangents = new Vector3[vertexCount];
+                    LeftVertices = LeftNormals = LeftTangents = null;
+                    RightVertices = RightNormals = RightTangents = null;
                 }
 
-                if (inverseShapes.Contains(shapeName))
+                if (needLeft && LeftVertices == null)
                 {
-                    SplitBlendShape(source, target, sourceVertices, splitBuffers, i, smoothWidth, -1f, ".inv");
-                    inverseSplitCount++;
+                    LeftVertices = new Vector3[vertexCount];
+                    LeftNormals = new Vector3[vertexCount];
+                    LeftTangents = new Vector3[vertexCount];
+                }
+
+                if (needRight && RightVertices == null)
+                {
+                    RightVertices = new Vector3[vertexCount];
+                    RightNormals = new Vector3[vertexCount];
+                    RightTangents = new Vector3[vertexCount];
                 }
             }
 
-            return new SplitBuildStats(inverseSplitCount, additiveSplitCount);
+            internal void Clear()
+            {
+                _cachedVertexMesh = null;
+                _vertices = null;
+                _bufferVertexCount = 0;
+                DeltaVertices = DeltaNormals = DeltaTangents = null;
+                LeftVertices = LeftNormals = LeftTangents = null;
+                RightVertices = RightNormals = RightTangents = null;
+            }
         }
 
-        private static void SplitBlendShape(
-            Mesh sourceMesh,
-            Mesh targetMesh,
-            Vector3[] sourceVertices,
-            SplitBuffers buffers,
-            int targetIndex,
+        internal static int AppendCompensateShape(
+            Mesh source,
+            Mesh target,
+            int sourceIndex,
             float smoothWidth,
-            float factor = -1f,
-            string suffix = ".inv")
+            bool positive,
+            bool split,
+            CompensateScratch scratch = null)
         {
-            int vertexCount = sourceMesh.vertexCount;
+            int frameCount = source.GetBlendShapeFrameCount(sourceIndex);
+            if (frameCount <= 0) return -1;
 
-            string shapeName = sourceMesh.GetBlendShapeName(targetIndex);
-            float frameWeight = sourceMesh.GetBlendShapeFrameWeight(targetIndex, 0);
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            string name = source.GetBlendShapeName(sourceIndex);
+            string dir = positive ? ".pos" : ".neg";
+            string suffix = ".__fbf.comp";
+            for (int serial = 1; HasCompensateName(target, name + suffix + dir, split); serial++)
+                suffix = ".__fbf.comp." + serial;
 
-            sourceMesh.GetBlendShapeFrameVertices(
-                targetIndex,
-                0,
-                buffers.DeltaVertices,
-                buffers.DeltaNormals,
-                buffers.DeltaTangents);
+            int first = target.blendShapeCount;
+            int vertexCount = source.vertexCount;
+            int targetFrame = frameCount - 1;
+            const float frameWeight = 100f;
+
+            scratch ??= new CompensateScratch();
+            scratch.EnsureBuffers(vertexCount, needLeft: split || !positive, needRight: split);
+
+            source.GetBlendShapeFrameVertices(
+                sourceIndex,
+                targetFrame,
+                scratch.DeltaVertices,
+                scratch.DeltaNormals,
+                scratch.DeltaTangents);
+
+            if (!split)
+            {
+                if (positive)
+                {
+                    target.AddBlendShapeFrame(
+                        name + suffix + dir,
+                        frameWeight,
+                        scratch.DeltaVertices,
+                        scratch.DeltaNormals,
+                        scratch.DeltaTangents);
+                }
+                else
+                {
+                    var dv = scratch.DeltaVertices;
+                    var dn = scratch.DeltaNormals;
+                    var dt = scratch.DeltaTangents;
+                    var nv = scratch.LeftVertices;
+                    var nn = scratch.LeftNormals;
+                    var nt = scratch.LeftTangents;
+                    for (int v = 0; v < vertexCount; v++)
+                    {
+                        nv[v] = -dv[v];
+                        nn[v] = -dn[v];
+                        nt[v] = -dt[v];
+                    }
+                    target.AddBlendShapeFrame(name + suffix + dir, frameWeight, nv, nn, nt);
+                }
+            }
+            else
+            {
+                Vector3[] sourceVertices = scratch.GetVertices(source);
+                AddSplitPair(target, name, sourceVertices, scratch, smoothWidth, positive ? 1f : -1f, suffix + dir);
+            }
+
+            stopwatch.Stop();
+            FaceBlendShapeFixDiagnostics.LogIfSlow(
+                "Append compensate shape",
+                stopwatch.Elapsed.TotalMilliseconds,
+                $"mesh={source.name}, shape={name}, positive={positive}, split={split}, frames={(split ? 2 : 1)}, targetBlendShapes={target.blendShapeCount}",
+                thresholdMilliseconds: 4d);
+            return first;
+        }
+
+        private static bool HasCompensateName(Mesh mesh, string prefix, bool split)
+        {
+            if (!split) return mesh.GetBlendShapeIndex(prefix) >= 0;
+            return mesh.GetBlendShapeIndex(prefix + ".L") >= 0 || mesh.GetBlendShapeIndex(prefix + ".R") >= 0;
+        }
+
+        private static void AddSplitPair(
+            Mesh targetMesh,
+            string shapeName,
+            Vector3[] sourceVertices,
+            CompensateScratch scratch,
+            float smoothWidth,
+            float factor,
+            string suffix)
+        {
+            int vertexCount = sourceVertices.Length;
+            const float frameWeight = 100f;
+            var dv = scratch.DeltaVertices;
+            var dn = scratch.DeltaNormals;
+            var dt = scratch.DeltaTangents;
+            var lv = scratch.LeftVertices;
+            var ln = scratch.LeftNormals;
+            var lt = scratch.LeftTangents;
+            var rv = scratch.RightVertices;
+            var rn = scratch.RightNormals;
+            var rt = scratch.RightTangents;
 
             for (int v = 0; v < vertexCount; v++)
             {
                 var (leftFactor, rightFactor) = MeshBlendShapeProcessor.CalculateSideFactor(sourceVertices[v].x, smoothWidth);
-                buffers.LeftVertices[v] = factor * leftFactor * buffers.DeltaVertices[v];
-                buffers.LeftNormals[v] = factor * leftFactor * buffers.DeltaNormals[v];
-                buffers.LeftTangents[v] = factor * leftFactor * buffers.DeltaTangents[v];
-                buffers.RightVertices[v] = factor * rightFactor * buffers.DeltaVertices[v];
-                buffers.RightNormals[v] = factor * rightFactor * buffers.DeltaNormals[v];
-                buffers.RightTangents[v] = factor * rightFactor * buffers.DeltaTangents[v];
+                float lf = factor * leftFactor;
+                float rf = factor * rightFactor;
+                lv[v] = lf * dv[v];
+                ln[v] = lf * dn[v];
+                lt[v] = lf * dt[v];
+                rv[v] = rf * dv[v];
+                rn[v] = rf * dn[v];
+                rt[v] = rf * dt[v];
             }
 
-            targetMesh.AddBlendShapeFrame(
-                shapeName + $"{suffix}.L",
-                frameWeight,
-                buffers.LeftVertices,
-                buffers.LeftNormals,
-                buffers.LeftTangents);
-            targetMesh.AddBlendShapeFrame(
-                shapeName + $"{suffix}.R",
-                frameWeight,
-                buffers.RightVertices,
-                buffers.RightNormals,
-                buffers.RightTangents);
+            targetMesh.AddBlendShapeFrame(shapeName + $"{suffix}.L", frameWeight, lv, ln, lt);
+            targetMesh.AddBlendShapeFrame(shapeName + $"{suffix}.R", frameWeight, rv, rn, rt);
         }
     }
 }

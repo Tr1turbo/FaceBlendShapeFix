@@ -24,6 +24,11 @@
             "name": "nadena.dev.ndmf",
             "expression": "1.8.0",
             "define": "FBF_NDMF_1_8_0"
+        },
+        {
+            "name": "nadena.dev.ndmf",
+            "expression": "1.15.1",
+            "define": "FBF_NDMF_1_15_1"
         }
     ],
     "noEngineReferences": false
