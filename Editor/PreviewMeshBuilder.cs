@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using UnityEngine;
 
 namespace Triturbo.FaceBlendShapeFix
@@ -80,7 +79,6 @@ namespace Triturbo.FaceBlendShapeFix
             int frameCount = source.GetBlendShapeFrameCount(sourceIndex);
             if (frameCount <= 0) return -1;
 
-            Stopwatch stopwatch = Stopwatch.StartNew();
             string name = source.GetBlendShapeName(sourceIndex);
             string dir = positive ? ".pos" : ".neg";
             string suffix = ".__fbf.comp";
@@ -136,12 +134,6 @@ namespace Triturbo.FaceBlendShapeFix
                 AddSplitPair(target, name, sourceVertices, scratch, smoothWidth, positive ? 1f : -1f, suffix + dir);
             }
 
-            stopwatch.Stop();
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Append compensate shape",
-                stopwatch.Elapsed.TotalMilliseconds,
-                $"mesh={source.name}, shape={name}, positive={positive}, split={split}, frames={(split ? 2 : 1)}, targetBlendShapes={target.blendShapeCount}",
-                thresholdMilliseconds: 4d);
             return first;
         }
 

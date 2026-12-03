@@ -1,7 +1,6 @@
 #if FBF_NDMF
 using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using nadena.dev.ndmf.preview;
@@ -104,7 +103,6 @@ namespace Triturbo.FaceBlendShapeFix
         public Task<IRenderFilterNode> Refresh(IEnumerable<(Renderer, Renderer)> proxyPairs, ComputeContext context,
             RenderAspects updatedAspects)
         {
-            Stopwatch timer = Stopwatch.StartNew();
             SkinnedMeshRenderer original = null;
             SkinnedMeshRenderer proxy = null;
             foreach (var pair in proxyPairs)
@@ -188,7 +186,6 @@ namespace Triturbo.FaceBlendShapeFix
                 }
             }
 
-            FaceBlendShapeFixDiagnostics.LogIfSlow("Preview refresh", timer.Elapsed.TotalMilliseconds);
             return Task.FromResult<IRenderFilterNode>(this);
         }
 
@@ -215,7 +212,6 @@ namespace Triturbo.FaceBlendShapeFix
 
         private void BakeStatic(Mesh source, BlendShapeFixPlan plan)
         {
-            Stopwatch timer = Stopwatch.StartNew();
             var mesh = MeshBlendShapeProcessor.BakeCorrectedShapes(source, plan);
             ClearSettleWatchers();
             if (_bakedMesh) Object.DestroyImmediate(_bakedMesh);
@@ -234,11 +230,6 @@ namespace Triturbo.FaceBlendShapeFix
                 _bakedSmoothWidths[i] = _components[i] ? _components[i].m_SmoothWidth : 0f;
             _initialized = true;
             WhatChanged |= RenderAspects.Mesh;
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Bake static preview mesh",
-                timer.Elapsed.TotalMilliseconds,
-                $"mesh={source.name}, vertices={source.vertexCount}, blendShapes={source.blendShapeCount}",
-                thresholdMilliseconds: 4d);
         }
 
         private bool UpdateCompensations(BlendShapeFixPlan current, SkinnedMeshRenderer proxy)
@@ -340,15 +331,9 @@ namespace Triturbo.FaceBlendShapeFix
         private void EnsureWorkingMesh()
         {
             if (_bakedMesh) return;
-            Stopwatch timer = Stopwatch.StartNew();
             _bakedMesh = Object.Instantiate(_sourceMesh);
             _bakedMesh.name = _sourceMesh.name + "_Preview";
             WhatChanged |= RenderAspects.Mesh;
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Instantiate preview working mesh",
-                timer.Elapsed.TotalMilliseconds,
-                $"mesh={_sourceMesh.name}, blendShapes={_sourceMesh.blendShapeCount}",
-                thresholdMilliseconds: 4d);
         }
 
         private bool HasAnyExplicitTarget()
