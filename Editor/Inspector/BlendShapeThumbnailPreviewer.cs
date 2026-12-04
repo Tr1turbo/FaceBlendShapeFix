@@ -152,7 +152,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             _heatmapColorsScratch = null;
         }
 
-        public bool TryGetThumbnail(string blendShapeName, bool requireHeatmap, out ThumbnailEntry entry)
+        public bool TryGetThumbnail(string blendShapeName, bool requireHeatmap, bool requestCapture, out ThumbnailEntry entry)
         {
             entry = null;
             if (string.IsNullOrEmpty(blendShapeName) || _renderer == null || _sourceMesh == null)
@@ -162,7 +162,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
             if (_cache.TryGetValue(blendShapeName, out entry))
             {
-                if (requireHeatmap &&
+                if (requestCapture && requireHeatmap &&
                     entry != null &&
                     entry.HasDeformation &&
                     entry.HeatmapTexture == null &&
@@ -174,7 +174,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 return true;
             }
 
-            if (_pendingSet.Add(blendShapeName))
+            if (requestCapture && _pendingSet.Add(blendShapeName))
             {
                 _pendingQueue.Enqueue(blendShapeName);
             }

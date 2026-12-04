@@ -41,28 +41,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         private bool _componentSettingsFoldout = true;
         private bool _editorSettingsFoldout = false;
         private readonly Dictionary<string, bool> _categoryFoldoutState = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<int, Rect> _cachedTargetShapeRects = new Dictionary<int, Rect>();
-        private readonly HashSet<int> _culledTargetIndicesInLayout = new HashSet<int>();
-        private int _cachedTargetShapeArraySize = -1;
-        private static GUIStyle _targetPlaceholderStyle;
-
-        private static GUIStyle TargetPlaceholderStyle
-        {
-            get
-            {
-                if (_targetPlaceholderStyle == null)
-                {
-                    RectOffset helpMargin = EditorStyles.helpBox.margin;
-                    _targetPlaceholderStyle = new GUIStyle
-                    {
-                        margin = new RectOffset(helpMargin.left, helpMargin.right, helpMargin.top, helpMargin.bottom),
-                        padding = new RectOffset(0, 0, 0, 0)
-                    };
-                }
-                return _targetPlaceholderStyle;
-            }
-        }
-
         private string _renamingCategoryKey = null;
         private string _renamingCategoryNewName = "";
 
@@ -170,9 +148,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             _blendShapeAnalysisCache = null;
             _blendShapeSyncBypassDelay = false;
             _blendShapeSyncEarliestStartTime = 0d;
-            _cachedTargetShapeRects.Clear();
-            _culledTargetIndicesInLayout.Clear();
-            _cachedTargetShapeArraySize = -1;
             EditorApplication.update -= OnEditorUpdate;
         }
 
@@ -480,7 +455,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 if (GUI.Button(buttonRect, CollapseAllBlendDataContent, style))
                 {
                     _targetShapeArrayDrawer?.CollapseAllBlendDataFoldouts();
-                    _cachedTargetShapeRects.Clear();
                 }
             }
         }
@@ -494,47 +468,8 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             
             if (targetShapesProp.arraySize == 0)
             {
-                _cachedTargetShapeRects.Clear();
-                _culledTargetIndicesInLayout.Clear();
-                _cachedTargetShapeArraySize = 0;
                 EditorGUILayout.HelpBox(L.Get("editor.no_target_shapes"), MessageType.Info);
                 return;
-            }
-
-            if (_cachedTargetShapeArraySize != targetShapesProp.arraySize)
-            {
-                _cachedTargetShapeRects.Clear();
-                _culledTargetIndicesInLayout.Clear();
-                _cachedTargetShapeArraySize = targetShapesProp.arraySize;
-            }
-
-            Event evt = Event.current;
-            EventType evtType = evt != null ? evt.type : EventType.Repaint;
-            bool allowCullInLayout = false;
-            float enterClipMinY = float.NegativeInfinity;
-            float enterClipMaxY = float.PositiveInfinity;
-            float exitClipMinY = float.NegativeInfinity;
-            float exitClipMaxY = float.PositiveInfinity;
-
-            if (evtType == EventType.Layout)
-            {
-                if (GUIUtility.hotControl == 0 &&
-                    !EditorGUIUtility.editingTextField &&
-                    BlendShapeDefinitionDrawer.TryGetVisibleRect(out Rect clipRect))
-                {
-                    // Hysteresis prevents boundary flip-flopping when scrolling near the top/bottom.
-                    const float unCullBuffer = 280f;
-                    const float cullBuffer = 440f;
-                    enterClipMinY = clipRect.yMin - unCullBuffer;
-                    enterClipMaxY = clipRect.yMax + unCullBuffer;
-                    exitClipMinY = clipRect.yMin - cullBuffer;
-                    exitClipMaxY = clipRect.yMax + cullBuffer;
-                    allowCullInLayout = true;
-                }
-                else if (GUIUtility.hotControl == 0 && !EditorGUIUtility.editingTextField)
-                {
-                    _culledTargetIndicesInLayout.Clear();
-                }
             }
 
             var groups = BuildCategoryGroups(targetShapesProp);
@@ -642,67 +577,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 {
                     foreach (int index in group.Indices)
                     {
-                        bool hasCached = _cachedTargetShapeRects.TryGetValue(index, out Rect cachedRect) && cachedRect.height > 0f;
-                        bool shouldCull;
-
-                        if (evtType == EventType.Layout)
-                        {
-                            if (!allowCullInLayout || !hasCached)
-                            {
-                                shouldCull = hasCached && _culledTargetIndicesInLayout.Contains(index);
-                            }
-                            else
-                            {
-                                bool wasCulled = _culledTargetIndicesInLayout.Contains(index);
-                                if (wasCulled)
-                                {
-                                    // Stay culled until within the tighter un-cull buffer.
-                                    bool stillOutside = cachedRect.yMax < enterClipMinY || cachedRect.yMin > enterClipMaxY;
-                                    shouldCull = stillOutside;
-                                }
-                                else
-                                {
-                                    // Only cull once safely beyond the wider exit buffer.
-                                    bool farOutside = cachedRect.yMax < exitClipMinY || cachedRect.yMin > exitClipMaxY;
-                                    shouldCull = farOutside;
-                                }
-
-                                if (shouldCull)
-                                {
-                                    _culledTargetIndicesInLayout.Add(index);
-                                }
-                                else
-                                {
-                                    _culledTargetIndicesInLayout.Remove(index);
-                                }
-                            }
-                        }
-                        else
-                        {
-                            shouldCull = hasCached && _culledTargetIndicesInLayout.Contains(index);
-                        }
-
-                        if (shouldCull)
-                        {
-                            // Match EditorStyles.helpBox vertical margin exactly so culled height == rendered height (0px delta).
-                            Rect placeholderRect = GUILayoutUtility.GetRect(0f, cachedRect.height, TargetPlaceholderStyle, GUILayout.ExpandWidth(true));
-                            if (evtType == EventType.Repaint && placeholderRect.height > 0f)
-                            {
-                                _cachedTargetShapeRects[index] = placeholderRect;
-                            }
-                        }
-                        else
-                        {
-                            Rect itemRect = EditorGUILayout.BeginVertical(GUIStyle.none);
-                            _targetShapeArrayDrawer.OnGUI(index);
-                            EditorGUILayout.EndVertical();
-
-                            if (evtType == EventType.Repaint && itemRect.height > 0f)
-                            {
-                                _cachedTargetShapeRects[index] = itemRect;
-                            }
-                        }
-                        
+                        _targetShapeArrayDrawer.OnGUI(index);
                         EditorGUILayout.Space();
                     }
                 }

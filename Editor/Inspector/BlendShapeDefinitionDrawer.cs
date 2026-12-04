@@ -78,21 +78,16 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         private static GUIStyle _filterTabLabelStyle;
 
         private Vector2 _scrollPosition;
-        private Vector2 _lastScrollPosition;
         private readonly List<float> _visibleElementHeights = new List<float>();
-        private float _frozenClipMinY = float.NegativeInfinity;
-        private float _frozenClipMaxY = float.PositiveInfinity;
-        private bool _frozenOuterVisible = true;
-        private bool _hasFrozenClip;
 
         private static readonly Func<Rect> GetGuiClipVisibleRect = CreateGuiClipVisibleRectDelegate();
 
-        internal static bool TryGetVisibleRect(out Rect visibleRect)
+        private static bool TryGetVisibleRect(out Rect visibleRect)
         {
             if (GetGuiClipVisibleRect != null)
             {
                 visibleRect = GetGuiClipVisibleRect();
-                return visibleRect.height > 0f;
+                return true;
             }
 
             visibleRect = default;
@@ -231,7 +226,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             _splitEyeShapeNames.Clear();
             _meshShapeIndexCache.Clear();
             _cachedIndexMesh = null;
-            _hasFrozenClip = false;
             definitionsProperty = null;
             _hoveredThumbnailShapeName = null;
             _searchQuery = string.Empty;
@@ -619,25 +613,12 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 EditorGUI.DrawRect(bodyRect, bgColor);
             }
 
-            Event evt = Event.current;
-            bool isLayout = evt != null && evt.type == EventType.Layout;
-            bool isEditingControl = GUIUtility.hotControl != 0 || EditorGUIUtility.editingTextField;
-
-            // Check outer Inspector visibility before entering the inner scroll view so an off-screen
-            // inner scroll view doesn't unnecessarily draw rows or enqueue thumbnail captures.
-            bool outerVisible = true;
-            if (!isEditingControl && useScrollView && !isLayout && TryGetVisibleRect(out Rect outerClip))
+            float clipMinY = float.NegativeInfinity;
+            float clipMaxY = float.PositiveInfinity;
+            if (Event.current.type == EventType.Repaint && TryGetVisibleRect(out Rect outerClip))
             {
-                const float outerBuffer = 120f;
-                if (bodyRect.height > 0f &&
-                    (bodyRect.yMax < outerClip.yMin - outerBuffer || bodyRect.yMin > outerClip.yMax + outerBuffer))
-                {
-                    outerVisible = false;
-                }
-            }
-            else if (isEditingControl && _hasFrozenClip)
-            {
-                outerVisible = _frozenOuterVisible;
+                clipMinY = outerClip.yMin;
+                clipMaxY = outerClip.yMax;
             }
 
             // Capture outer labelWidth before entering ScrollViewScope so the inner scrollbar
@@ -651,41 +632,25 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                     GUILayout.Height(maxScrollHeight),
                     GUILayout.ExpandWidth(true)))
                 {
-                    bool scrollMoved = !Mathf.Approximately(scroll.scrollPosition.y, _lastScrollPosition.y);
                     _scrollPosition = scroll.scrollPosition;
                     float prevInnerLabelWidth = EditorGUIUtility.labelWidth;
                     EditorGUIUtility.labelWidth = outerLabelWidth;
                     try
                     {
-                        DrawDefinitionListRows(
-                            totalHeight,
-                            useScrollView,
-                            maxScrollHeight,
-                            outerVisible,
-                            isLayout,
-                            isEditingControl && !scrollMoved,
-                            dividerColor);
+                        // Express the intersection of both viewports in scroll-content coordinates.
+                        float visibleMinY = _scrollPosition.y + Mathf.Max(0f, clipMinY - bodyRect.y);
+                        float visibleMaxY = _scrollPosition.y + Mathf.Min(maxScrollHeight, clipMaxY - bodyRect.y);
+                        DrawDefinitionListRows(totalHeight, useScrollView, visibleMinY, visibleMaxY, dividerColor);
                     }
                     finally
                     {
                         EditorGUIUtility.labelWidth = prevInnerLabelWidth;
                     }
-                    if (!isLayout)
-                    {
-                        _lastScrollPosition = _scrollPosition;
-                    }
                 }
             }
             else
             {
-                DrawDefinitionListRows(
-                    totalHeight,
-                    useScrollView,
-                    maxScrollHeight,
-                    outerVisible,
-                    isLayout,
-                    isEditingControl,
-                    dividerColor);
+                DrawDefinitionListRows(totalHeight, useScrollView, clipMinY, clipMaxY, dividerColor);
             }
 
             EditorGUILayout.EndVertical();
@@ -694,55 +659,12 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         private void DrawDefinitionListRows(
             float totalHeight,
             bool useScrollView,
-            float maxScrollHeight,
-            bool outerVisible,
-            bool isLayout,
-            bool isEditingControl,
+            float clipMinY,
+            float clipMaxY,
             Color dividerColor)
         {
-            // Reserve total height in a single GUILayout call so Layout pass skips all elements completely.
             Rect contentAreaRect = GUILayoutUtility.GetRect(0f, totalHeight, _zeroMarginVerticalStyle, GUILayout.ExpandWidth(true));
-            if (isLayout)
-            {
-                return;
-            }
-
-            float clipMinY = float.NegativeInfinity;
-            float clipMaxY = float.PositiveInfinity;
-            const float cullBuffer = 120f;
-
-            // Freeze the exact clip window while any IMGUI control is active (MouseDown -> MouseUp)
-            // so the number of rendered rows — and thus all control IDs below this list — stay identical!
-            if (isEditingControl && _hasFrozenClip)
-            {
-                clipMinY = _frozenClipMinY;
-                clipMaxY = _frozenClipMaxY;
-            }
-            else
-            {
-                if (useScrollView)
-                {
-                    clipMinY = contentAreaRect.y + _scrollPosition.y - cullBuffer;
-                    clipMaxY = contentAreaRect.y + _scrollPosition.y + maxScrollHeight + cullBuffer;
-                }
-                else if (TryGetVisibleRect(out Rect clipRect))
-                {
-                    clipMinY = clipRect.yMin - cullBuffer;
-                    clipMaxY = clipRect.yMax + cullBuffer;
-                }
-
-                _frozenClipMinY = clipMinY;
-                _frozenClipMaxY = clipMaxY;
-                _frozenOuterVisible = outerVisible;
-                _hasFrozenClip = true;
-            }
-
-            if (!outerVisible)
-            {
-                return;
-            }
-
-            Event evt = Event.current;
+            bool repaintVisible = Event.current.type == EventType.Repaint && clipMinY < clipMaxY;
             float padX = useScrollView ? 4f : 0f;
             float rowX = contentAreaRect.x + padX;
             float rowW = Mathf.Max(40f, contentAreaRect.width - padX * 2f);
@@ -753,7 +675,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 if (i > 0)
                 {
-                    if (cursorY >= clipMinY && cursorY <= clipMaxY && evt != null && evt.type == EventType.Repaint)
+                    if (repaintVisible && cursorY + 1f > clipMinY && cursorY < clipMaxY)
                     {
                         EditorGUI.DrawRect(new Rect(rowX, cursorY, rowW, 1f), dividerColor);
                     }
@@ -763,17 +685,15 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 float h = _visibleElementHeights[i];
                 float elementEndY = cursorY + h;
 
-                if (elementEndY >= clipMinY && cursorY <= clipMaxY)
+                int propIndex = visibleDefinitionIndices[i];
+                if (propIndex >= 0 && propIndex < propArraySize)
                 {
-                    int propIndex = visibleDefinitionIndices[i];
-                    if (propIndex >= 0 && propIndex < propArraySize)
+                    SerializedProperty definitionProp = definitionsProperty.GetArrayElementAtIndex(propIndex);
+                    if (definitionProp != null)
                     {
-                        SerializedProperty definitionProp = definitionsProperty.GetArrayElementAtIndex(propIndex);
-                        if (definitionProp != null)
-                        {
-                            Rect elementRect = new Rect(rowX, cursorY, rowW, h);
-                            DrawActiveDefinition(elementRect, definitionProp);
-                        }
+                        Rect elementRect = new Rect(rowX, cursorY, rowW, h);
+                        bool paintThumbnail = repaintVisible && elementEndY > clipMinY && cursorY < clipMaxY;
+                        DrawActiveDefinition(elementRect, definitionProp, paintThumbnail);
                     }
                 }
 
@@ -860,7 +780,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             return linesHeight;
         }
 
-        private void DrawActiveDefinition(Rect rect, SerializedProperty definitionProp)
+        private void DrawActiveDefinition(Rect rect, SerializedProperty definitionProp, bool paintThumbnail)
         {
             SerializedProperty nameProp = definitionProp.FindPropertyRelative(nameof(BlendShapeDefinition.m_BlendShapeName));
             SerializedProperty leftProp = definitionProp.FindPropertyRelative(nameof(BlendShapeDefinition.m_LeftEyeWeight));
@@ -878,7 +798,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 float thumbY = rect.y + (rect.height - ThumbnailSize) * 0.5f;
                 Rect thumbRect = new Rect(rect.x + 2f, thumbY, ThumbnailSize, ThumbnailSize);
-                DrawThumbnail(thumbRect, shapeName);
+                DrawThumbnail(thumbRect, shapeName, paintThumbnail);
 
                 thumbOffset = ThumbnailSize + ThumbnailSpacing + 2f;
                 contentRect = new Rect(rect.x + thumbOffset, rect.y, Mathf.Max(80f, rect.width - thumbOffset), rect.height);
@@ -1062,7 +982,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             return true;
         }
 
-        private void DrawThumbnail(Rect thumbRect, string shapeName)
+        private void DrawThumbnail(Rect thumbRect, string shapeName, bool paintThumbnail)
         {
             Event evt = Event.current;
             EventType evtType = evt != null ? evt.type : EventType.Repaint;
@@ -1084,8 +1004,14 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 return;
             }
 
+            bool clicked = evtType == EventType.MouseDown && evt.button == 0 && isHovered;
+            if (!paintThumbnail && !clicked)
+            {
+                return;
+            }
+
             bool showHeatmap = FaceBlendShapeFixEditorSettings.DefinitionThumbnailShowHeatmap;
-            if (_thumbnailPreviewer.TryGetThumbnail(shapeName, showHeatmap, out var entry) && entry != null)
+            if (_thumbnailPreviewer.TryGetThumbnail(shapeName, showHeatmap, paintThumbnail, out var entry) && entry != null)
             {
                 if (evtType == EventType.Repaint)
                 {
@@ -1109,7 +1035,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                         DrawRectBorder(thumbRect, ThumbnailHoverBorderColor, 1.5f);
                     }
                 }
-                else if (evtType == EventType.MouseDown && evt.button == 0 && isHovered)
+                else if (clicked)
                 {
                     SkinnedMeshRenderer smr = editor?.component?.TargetRenderer;
                     float currentWeight = (smr != null && entry.ShapeIndex >= 0) ? smr.GetBlendShapeWeight(entry.ShapeIndex) : 0f;
