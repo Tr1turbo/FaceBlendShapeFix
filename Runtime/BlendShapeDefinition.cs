@@ -12,8 +12,24 @@ namespace Triturbo.FaceBlendShapeFix.Runtime
         [Range(0f, 1f)] public float m_MouthWeight;
         public bool m_Protected;
 
+        public float LeftEyeWeight => m_Protected ? 0f : m_LeftEyeWeight;
+        public float RightEyeWeight => m_Protected ? 0f : m_RightEyeWeight;
+        public float MouthWeight => m_Protected ? 0f : m_MouthWeight;
+
         public BlendData ResolveBlendData(ShapeType targetShapeType)
         {
+            if (m_Protected)
+            {
+                return new BlendData
+                {
+                    m_TargetShapeName = m_BlendShapeName,
+                    m_Weight = 0f,
+                    m_LeftWeight = 0f,
+                    m_RightWeight = 0f,
+                    m_SplitLeftRight = false
+                };
+            }
+
             BlendData data;
             switch (targetShapeType)
             {
