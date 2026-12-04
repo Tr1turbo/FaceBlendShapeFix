@@ -95,7 +95,7 @@ MonoBehaviour:
       m_Aliases:
       - vrc.v.rr
     - m_DisplayName: vrc.v_sil
-      m_TargetShapeType: 3
+      m_TargetShapeType: 4
       m_UseGlobalDefinitions: 1
       m_CaseSensitive: 0
       m_Aliases:
