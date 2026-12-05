@@ -893,11 +893,11 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                         rightProp.floatValue = avg;
                     }
 
-                    EditorGUI.Slider(sliderRowRect, leftProp, 0f, 1f, L.Get("editor.definition.left_eye_weight"));
+                    EditorGUI.Slider(sliderRowRect, leftProp, 0f, 1f, L.G("editor.definition.left_eye_weight"));
 
                     lineRect.y += EditorGUIUtility.singleLineHeight + EditorGUIUtility.standardVerticalSpacing;
                     Rect rightSliderRowRect = new Rect(sliderRowRect.x, lineRect.y, sliderRowRect.width, lineRect.height);
-                    EditorGUI.Slider(rightSliderRowRect, rightProp, 0f, 1f, L.Get("editor.definition.right_eye_weight"));
+                    EditorGUI.Slider(rightSliderRowRect, rightProp, 0f, 1f, L.G("editor.definition.right_eye_weight"));
                 }
             }
             finally
@@ -960,11 +960,11 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 if (isProtected)
                 {
-                    EditorGUI.Slider(sliderRowRect, L.Get("editor.definition.mouth_weight"), 0f, 0f, 1f);
+                    EditorGUI.Slider(sliderRowRect, L.G("editor.definition.mouth_weight"), 0f, 0f, 1f);
                 }
                 else
                 {
-                    EditorGUI.Slider(sliderRowRect, mouthProp, 0f, 1f, L.Get("editor.definition.mouth_weight"));
+                    EditorGUI.Slider(sliderRowRect, mouthProp, 0f, 1f, L.G("editor.definition.mouth_weight"));
                 }
             }
             finally
@@ -1147,7 +1147,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
             try
             {
-                GUIContent protectedLabel = EditorGUI.BeginProperty(toggleRect, new GUIContent(L.Get("editor.protected")), protectedProp);
+                GUIContent protectedLabel = EditorGUI.BeginProperty(toggleRect, L.G("editor.protected"), protectedProp);
                 EditorGUI.BeginChangeCheck();
                 bool nextProtected = EditorGUI.Toggle(toggleRect, protectedLabel, protectedProp.boolValue);
                 if (EditorGUI.EndChangeCheck())

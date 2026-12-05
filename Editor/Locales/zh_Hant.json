@@ -72,7 +72,9 @@
     "editor.reset_blend.tooltip": "將被減去影響以將修復目標恢復為預設外觀的型態鍵。",
     "editor.additive_blendshapes": "疊加型態鍵",
 
-    "editor.warning.blendshape_not_zero": "此型態鍵在渲染器中的權重不為0。",
+    "editor.warning.blendshape_not_zero": "此型態鍵在渲染器中的權重不為 0。修復後會直接改變目前的臉部外觀，且其他修復目標仍會以未修復前的原始形狀進行重置，建議將修復目標保持為 0。",
+    "editor.warning.blendshape_not_zero.reset": "將目標渲染器的權重設為 0",
+    "editor.warning.blendshape_not_zero.reset.tooltip": "此操作會直接修改場景中目標渲染器（Target Renderer）的型態鍵權重，而非建置時才生效的非破壞性設定。",
     "editor.warning.component_disabled": "Face BlendShape Fix 將被停用，因為 GameObject 處於非作用中狀態。",
     "editor.warning.ndmf_missing": "未安裝 NDMF。Face BlendShape Fix 已停用。請新增 NDMF 清單並匯入 NDMF。",
     "editor.button.add_ndmf_listing": "新增 NDMF 清單",
@@ -90,6 +92,7 @@
     "editor.blend_data.invalid": "混合資料無效：未指定型態鍵名稱。",
 
     "editor.blend_shape_definitions": "全域型態鍵定義",
+    "editor.blend_shape_definitions.tooltip": "為目前作用中的型態鍵設定共用的眼部與嘴部重置權重。啟用「使用全域定義」的修復目標會依目標類型自動套用這裡的數值。",
     "editor.active_blend_shape_definitions": "作用中的型態鍵定義",
     "editor.blend_shape_definitions.help.no_renderer": "請指派具有有效網格的目標 SkinnedMeshRenderer，才能檢視全域型態鍵定義。",
     "editor.blend_shape_definitions.help.no_active_blendshapes": "目標渲染器目前沒有任何權重大於 0 的型態鍵，因此沒有可顯示的作用中定義。",
@@ -97,9 +100,13 @@
     "editor.blend_shape_definitions.help.no_matching_definitions": "已找到作用中的型態鍵，但沒有可顯示的對應全域型態鍵定義。",
 
     "editor.definition.eye_weight": "眼部權重",
+    "editor.definition.eye_weight.tooltip": "修復眼部目標（雙眼、左眼、右眼）時，要反向重置此型態鍵的程度（0 = 不重置，1 = 完全重置）。點擊左側連結按鈕可分別調整左右眼。",
     "editor.definition.left_eye_weight": "左眼權重",
+    "editor.definition.left_eye_weight.tooltip": "修復左眼或雙眼目標的左側區域時，要反向重置此型態鍵的程度（0 = 不重置，1 = 完全重置）。",
     "editor.definition.right_eye_weight": "右眼權重",
+    "editor.definition.right_eye_weight.tooltip": "修復右眼或雙眼目標的右側區域時，要反向重置此型態鍵的程度（0 = 不重置，1 = 完全重置）。",
     "editor.definition.mouth_weight": "嘴部權重",
+    "editor.definition.mouth_weight.tooltip": "修復嘴部目標（口型等）時，要反向重置此型態鍵的程度（0 = 不重置，1 = 完全重置）。",
     "editor.definition.filter.all": "全部",
     "editor.definition.filter.eyes": "眼部",
     "editor.definition.filter.mouth": "嘴部",
@@ -116,7 +123,7 @@
     "editor.definition.preview.popup.current_weight": "目前 ({0:0}%)",
     "editor.definition.preview.popup.reset_view": "重置視角",
     "editor.protected": "受保護",
-    "editor.protected.tooltip": "受保護的型態鍵在重置時會被跳過，始終保持權重為0。",
+    "editor.protected.tooltip": "保護此型態鍵不被任何修復目標重置（無論全域或區域定義皆會跳過並維持原狀）。",
     "editor.blendshape_cannot_reset_itself": "此型態鍵無法重置自身。",
     "editor.blendshape_is_protected": "此型態鍵受保護。",
 

@@ -72,7 +72,9 @@
     "editor.reset_blend.tooltip": "将被减去影响以将修复目标恢复为默认外观的形态键。",
     "editor.additive_blendshapes": "叠加形态键",
 
-    "editor.warning.blendshape_not_zero": "此形态键在渲染器中的权重不为0。",
+    "editor.warning.blendshape_not_zero": "此形态键在渲染器中的权重不为 0。修复后会直接改变当前的脸部外观，且其他修复目标仍会以未修复前的原始形状进行重置，建议将修复目标保持为 0。",
+    "editor.warning.blendshape_not_zero.reset": "将目标渲染器的权重设为 0",
+    "editor.warning.blendshape_not_zero.reset.tooltip": "此操作会直接修改场景中目标渲染器（Target Renderer）的形态键权重，而非构建时才生效的非破坏性设置。",
     "editor.warning.component_disabled": "Face BlendShape Fix 将被禁用，因为 GameObject 处于非活动状态。",
     "editor.warning.ndmf_missing": "未安装 NDMF。Face BlendShape Fix 已禁用。请添加 NDMF 列表并导入 NDMF。",
     "editor.button.add_ndmf_listing": "添加 NDMF 列表",
@@ -90,6 +92,7 @@
     "editor.blend_data.invalid": "混合数据无效：未指定形态键名称。",
 
     "editor.blend_shape_definitions": "全局形态键定义",
+    "editor.blend_shape_definitions.tooltip": "为当前活动的形态键设置共用的眼部与嘴部重置权重。启用“使用全局定义”的修复目标会根据目标类型自动应用这里的数值。",
     "editor.active_blend_shape_definitions": "活动的形态键定义",
     "editor.blend_shape_definitions.help.no_renderer": "请先指定带有有效网格的目标 SkinnedMeshRenderer，才能查看全局形态键定义。",
     "editor.blend_shape_definitions.help.no_active_blendshapes": "目标渲染器当前没有任何权重大于 0 的形态键，因此没有可显示的活动定义。",
@@ -97,9 +100,13 @@
     "editor.blend_shape_definitions.help.no_matching_definitions": "已找到活动形态键，但没有可显示的对应全局形态键定义。",
 
     "editor.definition.eye_weight": "眼部权重",
+    "editor.definition.eye_weight.tooltip": "修复眼部目标（双眼、左眼、右眼）时，反向重置此形态键的程度（0 = 不重置，1 = 完全重置）。点击左侧链接按钮可分别调整左右眼。",
     "editor.definition.left_eye_weight": "左眼权重",
+    "editor.definition.left_eye_weight.tooltip": "修复左眼或双眼目标的左侧区域时，反向重置此形态键的程度（0 = 不重置，1 = 完全重置）。",
     "editor.definition.right_eye_weight": "右眼权重",
+    "editor.definition.right_eye_weight.tooltip": "修复右眼或双眼目标的右侧区域时，反向重置此形态键的程度（0 = 不重置，1 = 完全重置）。",
     "editor.definition.mouth_weight": "嘴部权重",
+    "editor.definition.mouth_weight.tooltip": "修复嘴部目标（口型等）时，反向重置此形态键的程度（0 = 不重置，1 = 完全重置）。",
     "editor.definition.filter.all": "全部",
     "editor.definition.filter.eyes": "眼部",
     "editor.definition.filter.mouth": "嘴部",
@@ -116,7 +123,7 @@
     "editor.definition.preview.popup.current_weight": "当前 ({0:0}%)",
     "editor.definition.preview.popup.reset_view": "重置视角",
     "editor.protected": "受保护",
-    "editor.protected.tooltip": "受保护的形态键在重置时会被跳过，始终保持权重为0。",
+    "editor.protected.tooltip": "保护此形态键不被任何修复目标重置（无论全局还是局部定义都会跳过并保持原状）。",
     "editor.blendshape_cannot_reset_itself": "此形态键无法重置自身。",
     "editor.blendshape_is_protected": "此形态键受保护。",
 

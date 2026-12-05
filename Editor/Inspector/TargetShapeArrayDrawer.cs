@@ -245,7 +245,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             float previewMinimumWeight = 0f;
             if (_activeBlendShapes.Contains(currentName))
             {
-                EditorGUILayout.HelpBox(L.Get("editor.warning.blendshape_not_zero"), MessageType.Warning);
+                DrawNonZeroTargetWarning(currentName);
                 previewMinimumWeight = _blendShapeActivationObserver.GetWeight(currentName);
                 
                 if(displayedWeight < previewMinimumWeight)
@@ -417,6 +417,41 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
             DrawAdditionalBlendData(additionalBlendDataArrayProp, currentName);
             EditorGUILayout.EndVertical();
+        }
+
+        private void DrawNonZeroTargetWarning(string shapeName)
+        {
+            EditorGUILayout.HelpBox(L.Get("editor.warning.blendshape_not_zero"), MessageType.Warning);
+            Rect buttonRect = EditorGUI.IndentedRect(EditorGUILayout.GetControlRect());
+            Color prevBackground = GUI.backgroundColor;
+            GUI.backgroundColor = new Color(1f, 0.45f, 0.45f);
+            try
+            {
+                if (GUI.Button(buttonRect, L.G("editor.warning.blendshape_not_zero.reset")))
+                {
+                    ResetRendererBlendShapeWeight(shapeName);
+                }
+            }
+            finally
+            {
+                GUI.backgroundColor = prevBackground;
+            }
+        }
+
+        private void ResetRendererBlendShapeWeight(string shapeName)
+        {
+            SkinnedMeshRenderer smr = _component?.TargetRenderer;
+            Mesh mesh = smr ? smr.sharedMesh : null;
+            if (!smr || !mesh || string.IsNullOrEmpty(shapeName)) return;
+
+            int shapeIndex = mesh.GetBlendShapeIndex(shapeName);
+            if (shapeIndex < 0) return;
+
+            Undo.RecordObject(smr, "Reset Target BlendShape Weight to 0");
+            smr.SetBlendShapeWeight(shapeIndex, 0f);
+            EditorUtility.SetDirty(smr);
+            PrefabUtility.RecordPrefabInstancePropertyModifications(smr);
+            SceneView.RepaintAll();
         }
 
         /// <summary>
