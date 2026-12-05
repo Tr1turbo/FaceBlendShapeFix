@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
@@ -88,32 +87,15 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         /// </summary>
         public void Refresh()
         {
-            Stopwatch stopwatch = Stopwatch.StartNew();
-            int blendShapeCount = _renderer != null && _renderer.sharedMesh != null
-                ? _renderer.sharedMesh.blendShapeCount
-                : 0;
-
             if (_renderer == null || _renderer.sharedMesh == null)
             {
                 ClearCurrentActive();
                 NotifyIfChanged();
-                stopwatch.Stop();
-                FaceBlendShapeFixDiagnostics.LogIfSlow(
-                    "Activation observer refresh",
-                    stopwatch.Elapsed.TotalMilliseconds,
-                    $"renderer=null, blendShapes={blendShapeCount}, active=0",
-                    thresholdMilliseconds: 4d);
                 return;
             }
 
             UpdateCurrentActive();
             NotifyIfChanged();
-            stopwatch.Stop();
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Activation observer refresh",
-                stopwatch.Elapsed.TotalMilliseconds,
-                $"renderer={_renderer.name}, blendShapes={blendShapeCount}, active={_currentActive.Count}",
-                thresholdMilliseconds: 4d);
         }
 
         private void UpdateCurrentActive()

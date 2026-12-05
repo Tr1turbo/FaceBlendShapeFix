@@ -1,31 +1,21 @@
 #if FBF_NDMF
-using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Linq;
 using System.Threading.Tasks;
 using nadena.dev.ndmf.preview;
 using Triturbo.FaceBlendShapeFix.Runtime;
-using Unity.Profiling;
+using UnityEditor;
 using UnityEngine;
 using Object = UnityEngine.Object;
-using Stopwatch = System.Diagnostics.Stopwatch;
-
+using static Triturbo.FaceBlendShapeFix.PreviewMeshBuilder;
 
 namespace Triturbo.FaceBlendShapeFix
 {
     internal sealed class FaceBlendShapeFixPreviewFilter : IRenderFilter
     {
-        #region Fields
-
         private static readonly TogglablePreviewNode EnableNode = TogglablePreviewNode.Create(
-            () => "Face BlendShape Fix Preview",
-            "triturbo.face-blendshape-fix/preview",
-            true
-        );
-
-        #endregion
-
-        #region IRenderFilter Implementation
+            () => "Face BlendShape Fix Preview", "triturbo.face-blendshape-fix/preview", true);
 
         public IEnumerable<TogglablePreviewNode> GetPreviewControlNodes()
         {
@@ -34,1295 +24,510 @@ namespace Triturbo.FaceBlendShapeFix
 
         public bool IsEnabled(ComputeContext context)
         {
-            return context.Observe(EnableNode.IsEnabled);
+            bool passive = ObservePassive(context);
+            context.Observe(FaceBlendShapeFixPreviewState.ExplicitPreviewActiveVersion);
+            return passive || FaceBlendShapeFixPreviewState.Active.Count > 0;
+        }
+
+        internal static bool ObservePassive(ComputeContext context)
+        {
+            bool enabled = context.Observe(EnableNode.IsEnabled);
+            bool passive = context.Observe(FaceBlendShapeFixPreviewState.PassivePreviewEnabled);
+            return enabled && passive;
         }
 
         public ImmutableList<RenderGroup> GetTargetGroups(ComputeContext context)
         {
-            var groups = ImmutableList.CreateBuilder<RenderGroup>();
-            var seen = new HashSet<Renderer>();
-
-            foreach (var component in context.GetComponentsByType<FaceBlendShapeFixComponent>())
-            {
-                if (component == null) continue;
-                var isActive = context.Observe(component, c => c.isActiveAndEnabled);
-                if (!isActive) continue;
-
-                var renderer = context.Observe(component, c => c.TargetRenderer);
-                if (renderer == null) continue;
-
-                var mesh = context.Observe(renderer, r => r.sharedMesh);
-                if (mesh == null) continue;
-                if (!seen.Add(renderer))
-                {
-                    Debug.LogWarning($"ShapeBlend preview: renderer '{renderer.name}' already handled, skipping duplicate on '{component.name}'.");
-                    continue;
-                }
-                groups.Add(RenderGroup.For(renderer).WithData(component));
-            }
-            return groups.ToImmutable();
+            bool passive = ObservePassive(context);
+            if (!passive) context.Observe(FaceBlendShapeFixPreviewState.ExplicitPreviewActiveVersion);
+            // Match the depth-first component order used by the avatar build pass.
+            var ordered = context.GetSceneRoots()
+                .SelectMany(root => context.GetComponentsInChildren<FaceBlendShapeFixComponent>(root, true))
+                .Where(component => component != null && context.ActiveAndEnabled(component))
+                .Select(c => (FaceBlendShapeFixPreviewState.ObserveTargetRenderer(context, c), c));
+            return BlendShapeFixPlan.GroupComponents(ordered)
+                .Where(g => passive || g.Any(FaceBlendShapeFixPreviewState.Active.Contains))
+#if FBF_NDMF_1_15_1
+                .Select(g => RenderGroup.For(g.Key).WithData(g.ToArray(), SameComponents))
+#else
+                .Select(g => RenderGroup.For(g.Key).WithData(g.ToArray()))
+#endif
+                .ToImmutableList();
         }
+
+#if FBF_NDMF_1_15_1
+        private static bool SameComponents(FaceBlendShapeFixComponent[] a, FaceBlendShapeFixComponent[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (!ReferenceEquals(a[i], b[i])) return false;
+            return true;
+        }
+#endif
 
         public Task<IRenderFilterNode> Instantiate(RenderGroup group, IEnumerable<(Renderer, Renderer)> proxyPairs,
             ComputeContext context)
         {
-            var component = group.GetData<FaceBlendShapeFixComponent>();
-            var source = component?.TargetRenderer;
-
-            if (component == null || source == null)
-            {
-                return Task.FromResult<IRenderFilterNode>(null);
-            }
-
-            var node = new ShapeBlendPreviewNode(component, source);
+            var node = new PreviewNode(group.GetData<FaceBlendShapeFixComponent[]>());
             return node.Refresh(proxyPairs, context, RenderAspects.Everything);
         }
-
-        #endregion
     }
-    
-    internal sealed class ShapeBlendPreviewNode : IRenderFilterNode
+
+    internal sealed class PreviewNode : IRenderFilterNode
     {
-        private static readonly StringComparer NameComparer = StringComparer.Ordinal;
-        private static readonly ProfilerMarker RefreshMarker = new("FaceBlendShapeFixPreview.Refresh");
-        private static readonly ProfilerMarker OnFrameMarker = new("FaceBlendShapeFixPreview.OnFrame");
-        private static readonly ProfilerMarker RebuildPreviewMeshMarker = new("FaceBlendShapeFixPreview.RebuildPreviewMesh");
-        private static readonly ProfilerMarker RebuildTargetCachesMarker = new("FaceBlendShapeFixPreview.RebuildTargetCaches");
-        private static readonly ProfilerMarker ApplyCachedTargetsMarker = new("FaceBlendShapeFixPreview.ApplyCachedTargets");
-        private static readonly ProfilerMarker ApplyPreviewTargetMarker = new("FaceBlendShapeFixPreview.ApplyPreviewTarget");
+        private enum SettleState { Idle, Inspecting, Waiting, Requested }
 
-        private struct PreviewMeshData
-        {
-            public Mesh Mesh;
-            public Mesh SourceMesh;
-            public HashSet<string> InverseShapes;
-            public HashSet<string> AdditiveShapes;
-        }
+        private readonly FaceBlendShapeFixComponent[] _components;
+        private readonly Dictionary<int, (FaceBlendShapeFixComponent Component, float Weight)> _explicitWeights = new();
+        private readonly Dictionary<int, float> _liveWeights = new();
+        private readonly Dictionary<int, FrameCurve> _curves = new();
+        private readonly Dictionary<int, ScaleBasis> _scaleBases = new();
+        private readonly Dictionary<(int Source, float Width), CompensateChannel> _appended = new();
+        private readonly PreviewMeshBuilder.CompensateScratch _scratch = new();
+        private readonly PublishedValue<int> _settleVersion = new(0);
+        private SkinnedMeshRenderer _originalRenderer;
+        private Mesh _sourceMesh, _staticBakedMesh, _workingMesh;
+        private BlendShapeFixPlan _bakedPlan;
+        private Dictionary<(int Target, int Source, float Width), BlendShapeFixPlan.Coefficients> _bakedTerms;
+        private bool _bakedPassive, _firstFrameAfterRefresh, _refreshQueued, _lastClampWeights;
+        private SettleState _settle;
+        private double _settleDeadline;
+        private bool CanSettle => _bakedPassive && (_scaleBases.Count + _appended.Count > 0)
+            && _explicitWeights.Count == 0 && !IsInspectingTargetOrComponents();
+        internal static double ExternalSettleDelaySeconds = 1.0;
+        public RenderAspects WhatChanged { get; private set; }
 
-        // Resolved inverse preview data for one BlendData entry. All string-based lookups are
-        // paid during Refresh so OnFrame only touches numeric indices and multipliers.
-        private struct InverseEntryCache
-        {
-            public int BaseIndex;
-            public int LeftIndex;
-            public int RightIndex;
-            public float LeftWeight;
-            public float RightWeight;
-        }
-
-        // Resolved additive preview data for one additive entry. The split/non-split weighting
-        // decision is also flattened here so the frame loop does not branch on authoring data.
-        private struct AdditiveEntryCache
-        {
-            public int LeftIndex;
-            public int RightIndex;
-            public float LeftWeight;
-            public float RightWeight;
-        }
-
-        // Per-target cache consumed by OnFrame. This mirrors the authoring target shape, but all
-        // expensive mesh name resolution has already been converted into direct blend-shape indices.
-        private sealed class TargetCache
-        {
-            public int ComponentTargetIndex;
-            public string TargetName;
-            public int TargetBlendShapeIndex;
-            public float TargetWeight;
-            public InverseEntryCache[] InverseEntries = Array.Empty<InverseEntryCache>();
-            public AdditiveEntryCache[] AdditiveEntries = Array.Empty<AdditiveEntryCache>();
-        }
-
-
-        private readonly FaceBlendShapeFixComponent _component;
-        private readonly SkinnedMeshRenderer _sourceRenderer;
-        // Reused scratch state keeps the steady-state frame path allocation-free.
-        private readonly Dictionary<int, float> _scratchWeights = new();
-        private readonly Dictionary<string, TargetCache> _targetCacheByName = new(NameComparer);
-        private readonly Dictionary<int, TargetCache> _targetCacheByComponentIndex = new();
-        private readonly List<TargetCache> _targetCaches = new();
-        // Generated blend shapes live in the appended range of the preview mesh. We cache those
-        // indices once so each frame can zero only synthetic preview shapes, not the whole mesh.
-        private readonly List<int> _generatedBlendShapeIndices = new();
-        private PreviewMeshData _previewData;
-        private float _smoothWidth;
-        private int _configurationSignature;
-
-
-        private bool _hasPreviewRequest = false;
-
-        private bool _passivePreviewEnabled;
-
-        public RenderAspects WhatChanged => RenderAspects.Mesh | RenderAspects.Shapes;
-
-
-        #region Constructor and Lifecycle
-
-        public ShapeBlendPreviewNode(FaceBlendShapeFixComponent component, SkinnedMeshRenderer sourceRenderer)
-        {
-            _component = component;
-            _sourceRenderer = sourceRenderer;
-            _passivePreviewEnabled = FaceBlendShapeFixEditorSettings.PassivePreviewEnabled;
-        }
-
-        public void Dispose()
-        {
-            if (_previewData.Mesh != null)
-            {
-                Object.DestroyImmediate(_previewData.Mesh);
-                _previewData = default;
-            }
-        }
-
-        #endregion
-
-        #region IRenderFilterNode Implementation
+        internal PreviewNode(FaceBlendShapeFixComponent[] components) => _components = components;
 
         public Task<IRenderFilterNode> Refresh(IEnumerable<(Renderer, Renderer)> proxyPairs, ComputeContext context,
             RenderAspects updatedAspects)
         {
-            if (_component == null || _sourceRenderer == null)
+            SkinnedMeshRenderer original = null;
+            SkinnedMeshRenderer proxy = null;
+            foreach (var pair in proxyPairs)
             {
+                if (pair.Item2 is SkinnedMeshRenderer p)
+                {
+                    original = pair.Item1 as SkinnedMeshRenderer;
+                    proxy = p;
+                    break;
+                }
+            }
+
+            _originalRenderer = original;
+            var incoming = proxy ? proxy.sharedMesh : null;
+            _firstFrameAfterRefresh = true;
+            WhatChanged = 0;
+            context.Observe(_settleVersion);
+            context.Observe(FaceBlendShapeFixPreviewState.ExplicitPreviewTargetVersion);
+            bool passive = FaceBlendShapeFixPreviewFilter.ObservePassive(context);
+            if (_explicitWeights.Count != 0) WhatChanged |= RenderAspects.Shapes;
+            foreach (var target in _explicitWeights.Keys) _liveWeights.Remove(target);
+            foreach (var component in _components)
+                if (component) context.Observe(component);
+            ReadExplicitRequests(incoming);
+            if (!incoming)
+            {
+                if (_bakedPlan != null) WhatChanged |= RenderAspects.Mesh | RenderAspects.Shapes;
+                Dispose();
                 return Task.FromResult<IRenderFilterNode>(this);
             }
-
-            bool logEnabled = FaceBlendShapeFixPreviewProfiling.Enabled;
-            long startTicks = Stopwatch.GetTimestamp();
-            bool meshRebuilt = false;
-            bool meshAppended = false;
-            bool cacheRebuilt = false;
-            long shapeDiscoveryTicks = 0L;
-            long rebuildPreviewMeshTicks = 0L;
-            long appendPreviewMeshTicks = 0L;
-            long rebuildTargetCachesTicks = 0L;
-            int neededInverseShapeCount = 0;
-            int neededAdditiveShapeCount = 0;
-            int missingInverseShapeCount = 0;
-            int missingAdditiveShapeCount = 0;
-            bool sourceMeshChanged = false;
-            bool meshAspectChanged = (updatedAspects & RenderAspects.Mesh) != 0;
-            bool previewMeshMissing = false;
-            bool smoothWidthChanged = false;
-            string meshRebuildReason = "none";
-            string missingInvEntries = "none";
-            string missingAddEntries = "none";
-            HashSet<string> missingInvShapes = null;
-            HashSet<string> missingAddShapes = null;
-
-            
-
-            _hasPreviewRequest = _component != null && _component.TryGetPreviewRequest(out _);
-            _passivePreviewEnabled = FaceBlendShapeFixEditorSettings.PassivePreviewEnabled;
-
-            if(!_hasPreviewRequest && !_passivePreviewEnabled)
+            if (_explicitWeights.Count != 0) WhatChanged |= RenderAspects.Shapes;
+            bool meshChanged = !ReferenceEquals(incoming, _sourceMesh) || (updatedAspects & RenderAspects.Mesh) != 0;
+            bool resetNeeded = meshChanged || _bakedPlan == null || passive != _bakedPassive;
+            if (meshChanged) _scratch.Clear();
+            if (resetNeeded || (updatedAspects & RenderAspects.Shapes) != 0) _liveWeights.Clear();
+            float? Lookup(int source, string name)
             {
-                if (logEnabled)
-                {
-                    FaceBlendShapeFixPreviewProfiling.RecordRefresh(
-                        Stopwatch.GetTimestamp() - startTicks,
-                        meshRebuilt,
-                        cacheRebuilt);
-                }
-                return Task.FromResult<IRenderFilterNode>(this);
-
+                if (_explicitWeights.TryGetValue(source, out var request)) return request.Weight;
+                if (_liveWeights.TryGetValue(source, out var cached)) return cached;
+                return proxy.GetBlendShapeWeight(source);
             }
 
-            using (RefreshMarker.Auto())
-            {
-                // Refresh is the only place where we intentionally do the expensive work:
-                // 1. read the current preview topology requirements from authored data
-                // 2. rebuild the preview mesh only when the existing preview mesh no longer
-                //    covers the required split-shape sets
-                // 3. rebuild cached target metadata if either the mesh changed or authoring data changed
-                //
-                // This keeps steady-state OnFrame limited to cached numeric indices and one reusable
-                // scratch dictionary, which is the main optimization in this pass.
-                long shapeDiscoveryStart = Stopwatch.GetTimestamp();
-                HashSet<string> neededInvShapes = ComputeNeededInvShapes(_component);
-                HashSet<string> neededAddShapes = ComputeNeededAddShapes(_component);
-                int configurationSignature = context.Observe(_component, ComputeConfigurationSignature);
-                float currentSmoothWidth = context.Observe(_component, c => c.m_SmoothWidth);
-                Mesh currentSourceMesh = _sourceRenderer.sharedMesh;
-                shapeDiscoveryTicks = Stopwatch.GetTimestamp() - shapeDiscoveryStart;
-                neededInverseShapeCount = neededInvShapes.Count;
-                neededAdditiveShapeCount = neededAddShapes.Count;
-                missingInvShapes = GetMissingShapes(_previewData.InverseShapes, neededInvShapes);
-                missingAddShapes = GetMissingShapes(_previewData.AdditiveShapes, neededAddShapes);
-                missingInverseShapeCount = missingInvShapes.Count;
-                missingAdditiveShapeCount = missingAddShapes.Count;
-                sourceMeshChanged = _previewData.SourceMesh != currentSourceMesh;
-                previewMeshMissing = _previewData.Mesh == null;
-                smoothWidthChanged = Math.Abs(currentSmoothWidth - _smoothWidth) > float.Epsilon;
-                if (missingInvShapes.Count > 0)
-                {
-                    missingInvEntries = FormatMissingInverseShapeEntries(_component, missingInvShapes);
-                }
-
-                if (missingAddShapes.Count > 0)
-                {
-                    missingAddEntries = FormatMissingAdditiveShapeEntries(_component, missingAddShapes);
-                }
-
-                bool needsMeshRebuild =
-                    previewMeshMissing ||
-                    sourceMeshChanged ||
-                    meshAspectChanged ||
-                    smoothWidthChanged;
-                bool needsMeshAppend =
-                    !needsMeshRebuild &&
-                    (missingInvShapes.Count > 0 || missingAddShapes.Count > 0);
-
-                _smoothWidth = currentSmoothWidth;
-
-                if (needsMeshRebuild)
-                {
-                    meshRebuilt = true;
-                    meshRebuildReason = FormatMeshRebuildReason(
-                        previewMeshMissing,
-                        sourceMeshChanged,
-                        meshAspectChanged,
-                        smoothWidthChanged);
-                    long rebuildPreviewMeshStart = Stopwatch.GetTimestamp();
-                    using (RebuildPreviewMeshMarker.Auto())
-                    {
-                        RebuildPreviewMesh(neededInvShapes, neededAddShapes);
-                    }
-                    rebuildPreviewMeshTicks = Stopwatch.GetTimestamp() - rebuildPreviewMeshStart;
-                }
-                else if (needsMeshAppend)
-                {
-                    meshAppended = true;
-                    long appendPreviewMeshStart = Stopwatch.GetTimestamp();
-                    AppendPreviewMesh(missingInvShapes, missingAddShapes);
-                    appendPreviewMeshTicks = Stopwatch.GetTimestamp() - appendPreviewMeshStart;
-                }
-
-                bool needsCacheRebuild =
-                    needsMeshRebuild ||
-                    needsMeshAppend ||
-                    _configurationSignature != configurationSignature;
-
-                if (needsCacheRebuild)
-                {
-                    cacheRebuilt = true;
-                    _configurationSignature = configurationSignature;
-                    long rebuildTargetCachesStart = Stopwatch.GetTimestamp();
-                    using (RebuildTargetCachesMarker.Auto())
-                    {
-                        RebuildTargetCaches();
-                    }
-                    rebuildTargetCachesTicks = Stopwatch.GetTimestamp() - rebuildTargetCachesStart;
-                }
-            }
-
-            double refreshMilliseconds = FaceBlendShapeFixDiagnostics.ToMilliseconds(Stopwatch.GetTimestamp() - startTicks);
-            double shapeDiscoveryMilliseconds = FaceBlendShapeFixDiagnostics.ToMilliseconds(shapeDiscoveryTicks);
-            double rebuildPreviewMeshMilliseconds = FaceBlendShapeFixDiagnostics.ToMilliseconds(rebuildPreviewMeshTicks);
-            double appendPreviewMeshMilliseconds = FaceBlendShapeFixDiagnostics.ToMilliseconds(appendPreviewMeshTicks);
-            double rebuildTargetCachesMilliseconds = FaceBlendShapeFixDiagnostics.ToMilliseconds(rebuildTargetCachesTicks);
-
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Preview refresh",
-                refreshMilliseconds,
-                $"meshRebuilt={meshRebuilt}, meshAppended={meshAppended}, cacheRebuilt={cacheRebuilt}, " +
-                $"meshAspectChanged={meshAspectChanged}, sourceMeshChanged={sourceMeshChanged}, " +
-                $"previewMeshMissing={previewMeshMissing}, smoothWidthChanged={smoothWidthChanged}, " +
-                $"meshRebuildReason={meshRebuildReason}, " +
-                $"neededInv={neededInverseShapeCount}, neededAdd={neededAdditiveShapeCount}, " +
-                $"missingInv={missingInverseShapeCount}, missingAdd={missingAdditiveShapeCount}, " +
-                $"missingInvNames={FormatShapeSet(missingInvShapes)}, " +
-                $"missingAddNames={FormatShapeSet(missingAddShapes)}, " +
-                $"missingInvEntries={missingInvEntries}, " +
-                $"missingAddEntries={missingAddEntries}, " +
-                $"cachedTargets={_targetCaches.Count}, " +
-                $"shapeDiscovery={shapeDiscoveryMilliseconds:F2} ms, " +
-                $"meshRebuild={rebuildPreviewMeshMilliseconds:F2} ms, " +
-                $"meshAppend={appendPreviewMeshMilliseconds:F2} ms, " +
-                $"cacheRebuild={rebuildTargetCachesMilliseconds:F2} ms");
-
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Preview mesh rebuild",
-                rebuildPreviewMeshMilliseconds,
-                $"renderer={_sourceRenderer.name}, vertices={_sourceRenderer.sharedMesh?.vertexCount ?? 0}, " +
-                $"blendShapes={_sourceRenderer.sharedMesh?.blendShapeCount ?? 0}, " +
-                $"reason={meshRebuildReason}, neededInv={neededInverseShapeCount}, neededAdd={neededAdditiveShapeCount}, " +
-                $"missingInvNames={FormatShapeSet(missingInvShapes)}, missingAddNames={FormatShapeSet(missingAddShapes)}, " +
-                $"missingInvEntries={missingInvEntries}, missingAddEntries={missingAddEntries}",
-                thresholdMilliseconds: 4d);
-
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Preview mesh append",
-                appendPreviewMeshMilliseconds,
-                $"renderer={_sourceRenderer.name}, vertices={_sourceRenderer.sharedMesh?.vertexCount ?? 0}, " +
-                $"blendShapes={_sourceRenderer.sharedMesh?.blendShapeCount ?? 0}, " +
-                $"missingInv={missingInverseShapeCount}, missingAdd={missingAdditiveShapeCount}, " +
-                $"missingInvNames={FormatShapeSet(missingInvShapes)}, " +
-                $"missingAddNames={FormatShapeSet(missingAddShapes)}, " +
-                $"missingInvEntries={missingInvEntries}, " +
-                $"missingAddEntries={missingAddEntries}",
-                thresholdMilliseconds: 4d);
-
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Preview cache rebuild",
-                rebuildTargetCachesMilliseconds,
-                $"renderer={_sourceRenderer.name}, targetCaches={_targetCaches.Count}, " +
-                $"generatedBlendShapes={_generatedBlendShapeIndices.Count}",
-                thresholdMilliseconds: 4d);
-
-            if (logEnabled)
-            {
-                FaceBlendShapeFixPreviewProfiling.RecordRefresh(
-                    Stopwatch.GetTimestamp() - startTicks,
-                    meshRebuilt,
-                    cacheRebuilt);
-            }
-
+            var current = BlendShapeFixPlan.Resolve(incoming, Lookup, _components,
+                passive ? null : new HashSet<int>(_explicitWeights.Keys));
+            _refreshQueued = false;
+            _lastClampWeights = PlayerSettings.legacyClampBlendShapeWeights;
+            if (resetNeeded || (_settle == SettleState.Requested && CanSettle))
+                Rebase(incoming, passive ? current : BlendShapeFixPlan.Empty, passive);
+            if (!ReferenceEquals(current, _bakedPlan)) UpdateChannels(current, proxy);
+            WatchSettle();
             return Task.FromResult<IRenderFilterNode>(this);
+        }
+
+        private void ReadExplicitRequests(Mesh mesh)
+        {
+            _explicitWeights.Clear();
+            if (!mesh) return;
+            foreach (var component in _components)
+            {
+                if (!component || !component.TryGetPreviewRequest(out var req) || !req.IsPreviewEnable ||
+                    string.IsNullOrEmpty(req.Target?.m_TargetShapeName)) continue;
+                int target = mesh.GetBlendShapeIndex(req.Target.m_TargetShapeName);
+                if (target >= 0) _explicitWeights[target] = (component, req.Weight);
+            }
+        }
+
+        private void Rebase(Mesh source, BlendShapeFixPlan baselinePlan, bool passive)
+        {
+            var mesh = passive ? MeshBlendShapeProcessor.BakeCorrectedShapes(source, baselinePlan) : null;
+            if (_workingMesh) Object.DestroyImmediate(_workingMesh);
+            if (_staticBakedMesh) Object.DestroyImmediate(_staticBakedMesh);
+            _sourceMesh = source;
+            _staticBakedMesh = mesh;
+            _workingMesh = null;
+            _bakedPlan = baselinePlan;
+            _bakedTerms = baselinePlan.CompensateTerms();
+            _bakedPassive = passive;
+            if (_scaleBases.Count + _appended.Count > 0) WhatChanged |= RenderAspects.Shapes;
+            _curves.Clear();
+            _scaleBases.Clear();
+            _appended.Clear();
+            WhatChanged |= RenderAspects.Mesh;
+        }
+
+        private void CompactWorkingMesh()
+        {
+            if (_workingMesh) Object.DestroyImmediate(_workingMesh);
+            _workingMesh = null;
+            _appended.Clear();
+            _scaleBases.Clear();
+            WhatChanged |= RenderAspects.Mesh | RenderAspects.Shapes;
+        }
+
+        private readonly struct Diff
+        {
+            internal readonly int Target;
+            internal readonly BlendShapeFixPlan.Coefficients Current;
+            internal readonly Vector2 Baseline;
+            internal Diff(int target, BlendShapeFixPlan.Coefficients current, Vector2 baseline)
+            {
+                Target = target;
+                Current = current;
+                Baseline = baseline;
+            }
+        }
+
+        private Dictionary<(int Source, float Width), List<Diff>> ComputeDiffs(BlendShapeFixPlan current)
+        {
+            var result = new Dictionary<(int Source, float Width), List<Diff>>();
+            var now = current.CompensateTerms();
+            foreach (var group in now.Keys.Union(_bakedTerms.Keys).GroupBy(k => (k.Source, k.Width)))
+            {
+                current.Weights.TryGetValue(group.Key.Source, out float weight);
+                _bakedPlan.Weights.TryGetValue(group.Key.Source, out float bakedWeight);
+                var diffs = new List<Diff>();
+                bool needed = _appended.ContainsKey(group.Key);
+                foreach (var key in group)
+                {
+                    now.TryGetValue(key, out var after);
+                    _bakedTerms.TryGetValue(key, out var before);
+                    var baseline = before.Evaluate(bakedWeight);
+                    needed |= !after.Inverse.Equals(before.Inverse) || !after.Constant.Equals(before.Constant)
+                        || !after.Evaluate(weight).Equals(baseline);
+                    diffs.Add(new Diff(key.Target, after, baseline));
+                }
+                if (needed) result.Add(group.Key, diffs);
+            }
+            return result;
+        }
+
+        private FrameCurve Curve(int index)
+        {
+            if (!_curves.TryGetValue(index, out var curve))
+                _curves[index] = curve = new FrameCurve(_sourceMesh, index);
+            return curve;
+        }
+
+        private int Append(int source, float width, CompensateSide side, bool positive, int frame = -1)
+        {
+            if (!_workingMesh)
+            {
+                var baseMesh = _staticBakedMesh ? _staticBakedMesh : _sourceMesh;
+                _workingMesh = Object.Instantiate(baseMesh);
+                _workingMesh.name = _sourceMesh.name + "_Preview";
+            }
+            WhatChanged |= RenderAspects.Mesh;
+            return PreviewMeshBuilder.AppendCompensate(_sourceMesh, _workingMesh, source, width, side, positive, _scratch, frame);
+        }
+
+        private const int MinRetiredSlotCompactThreshold = 32;
+
+        private void UpdateChannels(BlendShapeFixPlan current, SkinnedMeshRenderer proxy)
+        {
+            float CurrentTargetWeight(int target) =>
+                _explicitWeights.TryGetValue(target, out var req) ? req.Weight :
+                _liveWeights.TryGetValue(target, out var cached) ? cached :
+                proxy.GetBlendShapeWeight(target);
+
+            var groups = ComputeDiffs(current);
+            int retiredSlots = 0, activeSlots = 0;
+            List<(int Source, float Width)> pruneChannels = null;
+            foreach (var (key, channel) in _appended)
+            {
+                if (!groups.ContainsKey(key))
+                {
+                    if (channel.Diffs.Count > 0)
+                    {
+                        channel.Diffs.Clear();
+                        WhatChanged |= RenderAspects.Shapes;
+                    }
+                    int total = channel.TotalSlots;
+                    if (total == 0) (pruneChannels ??= new()).Add(key);
+                    else retiredSlots += total;
+                }
+                else
+                {
+                    int retired = channel.RetiredSlots;
+                    retiredSlots += retired;
+                    activeSlots += channel.TotalSlots - retired;
+                }
+            }
+            if (pruneChannels != null)
+                foreach (var key in pruneChannels) _appended.Remove(key);
+            List<int> pruneScales = null;
+            foreach (var (index, basis) in _scaleBases)
+            {
+                current.Targets.TryGetValue(index, out var now);
+                _bakedPlan.Targets.TryGetValue(index, out var before);
+                float delta = (now?.Scale ?? 1f) - (before?.Scale ?? 1f);
+                int total = basis.TotalSlots;
+                if (delta == 0f)
+                {
+                    if (total == 0) (pruneScales ??= new()).Add(index);
+                    else retiredSlots += total;
+                }
+                else activeSlots += total;
+            }
+            if (pruneScales != null)
+                foreach (var index in pruneScales) _scaleBases.Remove(index);
+            if (retiredSlots >= Mathf.Max(MinRetiredSlotCompactThreshold, activeSlots * 2))
+            {
+                CompactWorkingMesh();
+                groups = ComputeDiffs(current);
+            }
+            foreach (var (key, diffs) in groups)
+            {
+                if (!_appended.TryGetValue(key, out var channel))
+                    _appended[key] = channel = new CompensateChannel();
+                channel.Diffs = diffs;
+                current.Weights.TryGetValue(key.Source, out float weight);
+                bool split = false;
+                var currentSum = Vector2.zero;
+                foreach (var diff in diffs)
+                {
+                    var curve = Curve(diff.Target);
+                    var sides = diff.Current.Evaluate(weight) - diff.Baseline;
+                    split |= sides.x != sides.y || diff.Current.Inverse.x != diff.Current.Inverse.y;
+                    float ratio = curve.EvaluateCorrectionRatio(CurrentTargetWeight(diff.Target), _lastClampWeights);
+                    currentSum += sides * (100f * ratio);
+                }
+                channel.Ensure(split, currentSum, _lastClampWeights, (side, pos) => Append(key.Source, key.Width, side, pos));
+                WhatChanged |= RenderAspects.Shapes;
+            }
+            foreach (int index in current.Targets.Keys.Union(_bakedPlan.Targets.Keys).Union(_scaleBases.Keys).ToArray())
+            {
+                current.Targets.TryGetValue(index, out var now);
+                _bakedPlan.Targets.TryGetValue(index, out var before);
+                float delta = (now?.Scale ?? 1f) - (before?.Scale ?? 1f);
+                if (!_scaleBases.TryGetValue(index, out var basis))
+                {
+                    if (delta == 0 || _sourceMesh.GetBlendShapeFrameCount(index) == 0) continue;
+                    _scaleBases[index] = basis = new ScaleBasis(Curve(index));
+                }
+                basis.Ensure(delta, CurrentTargetWeight(index), _lastClampWeights,
+                    (frame, pos) => Append(index, 0f, CompensateSide.Both, pos, frame));
+                WhatChanged |= RenderAspects.Shapes;
+            }
+        }
+
+        private sealed class CompensateChannel
+        {
+            private SignedSlotList _left = new(), _right, _retired;
+            internal List<Diff> Diffs = new();
+            internal int RetiredSlots => _retired?.SlotCount ?? 0;
+            internal int TotalSlots => _left.SlotCount + (_right?.SlotCount ?? 0) + RetiredSlots;
+
+            internal void Ensure(bool split, Vector2 currentSum, bool clamp, System.Func<CompensateSide, bool, int> append)
+            {
+                if (split && _right == null)
+                {
+                    _retired = _left;
+                    _left = new();
+                    _right = new();
+                }
+                if (_right == null)
+                {
+                    _left.Ensure(currentSum.x, clamp, pos => append(CompensateSide.Both, pos));
+                }
+                else
+                {
+                    _left.Ensure(currentSum.x, clamp, pos => append(CompensateSide.Left, pos));
+                    _right.Ensure(currentSum.y, clamp, pos => append(CompensateSide.Right, pos));
+                }
+            }
+
+            internal bool Apply(SkinnedMeshRenderer smr, Vector2 sum, bool clamp)
+            {
+                _retired?.Apply(smr, 0f, clamp);
+                bool overflow = _left.Apply(smr, sum.x, clamp);
+                if (_right != null) overflow |= _right.Apply(smr, sum.y, clamp);
+                return overflow;
+            }
+        }
+
+        private sealed class ScaleBasis
+        {
+            private readonly FrameCurve _curve;
+            private readonly SignedSlotList[] _frames;
+            private float _delta;
+            internal int TotalSlots
+            {
+                get
+                {
+                    int sum = 0;
+                    for (int i = 0; i < _frames.Length; i++) sum += _frames[i].SlotCount;
+                    return sum;
+                }
+            }
+            internal ScaleBasis(FrameCurve curve)
+            {
+                _curve = curve;
+                _frames = new SignedSlotList[curve.Count];
+                for (int i = 0; i < _frames.Length; i++) _frames[i] = new SignedSlotList();
+            }
+            internal void Ensure(float delta, float currentWeight, bool clamp, System.Func<int, bool, int> append)
+            {
+                _delta = delta;
+                var (upper, hi, lo) = _curve.Evaluate(currentWeight, clamp);
+                for (int i = 0; i < _frames.Length; i++)
+                {
+                    float currentValue = 100f * delta * (i == upper ? hi : i == upper - 1 ? lo : 0f);
+                    _frames[i].Ensure(currentValue, clamp, pos => append(i, pos));
+                }
+            }
+            internal bool Apply(SkinnedMeshRenderer smr, float weight, bool clamp)
+            {
+                var (upper, hi, lo) = _curve.Evaluate(weight, clamp);
+                bool overflow = false;
+                for (int i = 0; i < _frames.Length; i++)
+                {
+                    float value = 100f * _delta * (i == upper ? hi : i == upper - 1 ? lo : 0f);
+                    overflow |= _frames[i].Apply(smr, value, clamp);
+                }
+                return overflow;
+            }
+        }
+
+        private bool IsInspectingTargetOrComponents() =>
+            (_originalRenderer && (Selection.Contains(_originalRenderer) || Selection.Contains(_originalRenderer.gameObject))) ||
+            _components.Any(c => c && (Selection.Contains(c) || Selection.Contains(c.gameObject)));
+
+        private void SetState(SettleState state)
+        {
+            if (_settle == state) return;
+            Selection.selectionChanged -= OnSelectionChanged;
+            EditorApplication.update -= CheckTimer;
+            _settle = state;
+            if (state == SettleState.Inspecting || state == SettleState.Waiting)
+                Selection.selectionChanged += OnSelectionChanged;
+            if (state == SettleState.Waiting) EditorApplication.update += CheckTimer;
+        }
+
+        private void WatchSettle()
+        {
+            _settleDeadline = EditorApplication.timeSinceStartup + ExternalSettleDelaySeconds;
+            SetState(!_bakedPassive || _scaleBases.Count + _appended.Count == 0 ? SettleState.Idle :
+                CanSettle ? SettleState.Waiting : SettleState.Inspecting);
+        }
+
+        private void OnSelectionChanged()
+        {
+            WatchSettle();
+            if (CanSettle && GUIUtility.hotControl == 0) RequestSettle();
+        }
+
+        private void CheckTimer()
+        {
+            if (EditorApplication.timeSinceStartup >= _settleDeadline && GUIUtility.hotControl == 0 && CanSettle)
+                RequestSettle();
+        }
+
+        private void RequestSettle()
+        {
+            SetState(SettleState.Requested);
+            QueueRefresh();
+        }
+
+        private void QueueRefresh()
+        {
+            if (_refreshQueued) return;
+            _refreshQueued = true;
+            _settleVersion.Value++;
         }
 
         public void OnFrame(Renderer original, Renderer proxy)
         {
-            if (original is not SkinnedMeshRenderer || proxy is not SkinnedMeshRenderer proxySmr)
+            if (!_firstFrameAfterRefresh) WhatChanged = 0;
+            _firstFrameAfterRefresh = false;
+            if (!(proxy is SkinnedMeshRenderer smr) || _bakedPlan == null) return;
+            var activeMesh = _workingMesh ? _workingMesh : _staticBakedMesh;
+            if (activeMesh) smr.sharedMesh = activeMesh;
+            foreach (var (target, winner) in _explicitWeights)
             {
-                return;
+                var component = winner.Component;
+                if (component && component.TryGetPreviewRequest(out var request) && request.IsPreviewEnable &&
+                    request.Target?.m_TargetShapeName == _sourceMesh.GetBlendShapeName(target))
+                    smr.SetBlendShapeWeight(target, request.Weight);
             }
 
-            bool logEnabled = FaceBlendShapeFixPreviewProfiling.Enabled;
-            long startTicks = Stopwatch.GetTimestamp();
-            int appliedTargetCount = 0;
-            int weightsWritten = 0;
-            PreviewRequest previewRequest = default;
-            _hasPreviewRequest = _component != null && _component.TryGetPreviewRequest(out previewRequest);
-            _passivePreviewEnabled = FaceBlendShapeFixEditorSettings.PassivePreviewEnabled;
-
-            using (OnFrameMarker.Auto())
+            foreach (var (source, baseline) in _bakedPlan.Weights)
             {
-                // Explicit preview always wins. Passive preview is the legacy "read live target weights
-                // every frame" behavior and can now be globally disabled. When both are off we leave the
-                // proxy visually inert by not assigning the preview mesh and by skipping all cached work.
-                string skipShapeName = null;
-                TargetCache previewTargetCache = null;
-
-                if (_hasPreviewRequest)
-                {
-                    EnsureExplicitPreviewRequestReady();
-                }
-
-                if (_hasPreviewRequest &&
-                    TryGetPreviewTargetCache(previewRequest, out previewTargetCache))
-                {
-                    skipShapeName = previewTargetCache.TargetName;
-                }
-                else if (_hasPreviewRequest && previewRequest.Target != null)
-                {
-                    skipShapeName = previewRequest.Target.m_TargetShapeName;
-                }
-
-                if (_hasPreviewRequest || _passivePreviewEnabled)
-                {
-                    if (_previewData.Mesh != null)
+                float live = smr.GetBlendShapeWeight(source);
+                float previous = _liveWeights.TryGetValue(source, out var cached) ? cached : baseline;
+                _liveWeights[source] = live;
+                if (live.Equals(previous)) continue;
+                foreach (var (key, coefficients) in _bakedTerms)
+                    if (key.Source == source && !coefficients.Inverse.Equals(Vector2.zero) &&
+                        (!_appended.TryGetValue((source, key.Width), out var channel) || channel.Diffs.Count == 0))
                     {
-                        proxySmr.sharedMesh = _previewData.Mesh;
+                        QueueRefresh();
+                        break;
                     }
-
-                    // Clear only the reusable scratch state. All generated preview-only shapes are then
-                    // seeded to zero so any omitted writes this frame do not leave stale .inv/.add values
-                    // behind from a previous preview target or previous live weights.
-                    _scratchWeights.Clear();
-                    ZeroGeneratedBlendShapeWeights(_scratchWeights);
-
-                    using (ApplyCachedTargetsMarker.Auto())
-                    {
-                        foreach (TargetCache targetCache in _targetCaches)
-                        {
-                            if (skipShapeName != null && targetCache.TargetName == skipShapeName)
-                            {
-                                continue;
-                            }
-
-                            float baseWeight = proxySmr.GetBlendShapeWeight(targetCache.TargetBlendShapeIndex);
-                            if (baseWeight <= 0f)
-                            {
-                                continue;
-                            }
-
-                            ApplyTargetWeights(_scratchWeights, proxySmr, targetCache, baseWeight);
-                            appliedTargetCount++;
-                        }
-                    }
-
-                    if (_hasPreviewRequest && previewTargetCache != null)
-                    {
-                        using (ApplyPreviewTargetMarker.Auto())
-                        {
-                            ApplyTargetWeights(_scratchWeights, proxySmr, previewTargetCache, previewRequest.Weight);
-                        }
-
-                        appliedTargetCount++;
-                    }
-
-                    weightsWritten = _scratchWeights.Count;
-                    foreach (KeyValuePair<int, float> weight in _scratchWeights)
-                    {
-                        proxySmr.SetBlendShapeWeight(weight.Key, weight.Value);
-                    }
+            }
+            bool clamp = PlayerSettings.legacyClampBlendShapeWeights;
+            if (clamp != _lastClampWeights) QueueRefresh();
+            foreach (var (target, basis) in _scaleBases)
+                if (basis.Apply(smr, smr.GetBlendShapeWeight(target), clamp)) QueueRefresh();
+            foreach (var (key, channel) in _appended)
+            {
+                float weight = smr.GetBlendShapeWeight(key.Source);
+                var sum = Vector2.zero;
+                foreach (var diff in channel.Diffs)
+                {
+                    float ratio = _curves[diff.Target].EvaluateCorrectionRatio(smr.GetBlendShapeWeight(diff.Target), clamp);
+                    sum += (diff.Current.Evaluate(weight) - diff.Baseline) * (100f * ratio);
                 }
+                if (channel.Apply(smr, sum, clamp)) QueueRefresh();
             }
-
-            if (logEnabled)
-            {
-                FaceBlendShapeFixPreviewProfiling.RecordFrame(
-                    Stopwatch.GetTimestamp() - startTicks,
-                    appliedTargetCount,
-                    _targetCaches.Count,
-                    _generatedBlendShapeIndices.Count);
-            }
-
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "Preview on-frame",
-                FaceBlendShapeFixDiagnostics.ToMilliseconds(Stopwatch.GetTimestamp() - startTicks),
-                $"renderer={_sourceRenderer.name}, appliedTargets={appliedTargetCount}, " +
-                $"cachedTargets={_targetCaches.Count}, generatedBlendShapes={_generatedBlendShapeIndices.Count}, " +
-                $"weightsWritten={weightsWritten}");
         }
 
-        #endregion
-
-        #region Weight Calculation
-
-        private static void ApplyTargetWeights(
-            Dictionary<int, float> weights,
-            SkinnedMeshRenderer proxy,
-            TargetCache targetCache,
-            float weight)
+        public void Dispose()
         {
-            // The target cache already contains fully resolved indices, so the frame path only reads
-            // current base weights from the proxy and accumulates numeric output weights.
-            weights[targetCache.TargetBlendShapeIndex] = weight * targetCache.TargetWeight;
-
-            float factor = weight / 100f;
-            foreach (InverseEntryCache entry in targetCache.InverseEntries)
-            {
-                float baseWeight = proxy.GetBlendShapeWeight(entry.BaseIndex);
-                if (baseWeight <= 0f)
-                {
-                    continue;
-                }
-
-                AccumulateWeight(weights, entry.RightIndex, baseWeight * entry.RightWeight * factor);
-                AccumulateWeight(weights, entry.LeftIndex, baseWeight * entry.LeftWeight * factor);
-            }
-
-            foreach (AdditiveEntryCache entry in targetCache.AdditiveEntries)
-            {
-                AccumulateWeight(weights, entry.RightIndex, entry.RightWeight * weight);
-                AccumulateWeight(weights, entry.LeftIndex, entry.LeftWeight * weight);
-            }
+            SetState(SettleState.Idle);
+            _scratch.Clear();
+            if (_workingMesh) Object.DestroyImmediate(_workingMesh);
+            if (_staticBakedMesh) Object.DestroyImmediate(_staticBakedMesh);
+            _sourceMesh = _staticBakedMesh = _workingMesh = null;
+            _bakedPlan = null;
+            _bakedTerms = null;
+            _originalRenderer = null;
+            _appended.Clear();
+            _scaleBases.Clear();
+            _curves.Clear();
+            _liveWeights.Clear();
+            _explicitWeights.Clear();
         }
-
-        private static void AccumulateWeight(Dictionary<int, float> weights, int index, float delta)
-        {
-            if (index < 0 || Mathf.Approximately(delta, 0f))
-            {
-                return;
-            }
-
-            if (!weights.TryAdd(index, delta))
-            {
-                weights[index] += delta;
-            }
-        }
-
-        private void ZeroGeneratedBlendShapeWeights(Dictionary<int, float> weights)
-        {
-            // Only synthetic preview shapes need to be force-zeroed here. Base mesh blend shapes are
-            // still driven by the proxy's existing weights and should not be overwritten pre-emptively.
-            foreach (int index in _generatedBlendShapeIndices)
-            {
-                weights[index] = 0f;
-            }
-        }
-
-        private bool TryGetPreviewTargetCache(PreviewRequest request, out TargetCache targetCache)
-        {
-            if (_targetCacheByComponentIndex.TryGetValue(request.TargetIndex, out targetCache))
-            {
-                return true;
-            }
-
-            if (request.Target != null && !string.IsNullOrEmpty(request.Target.m_TargetShapeName))
-            {
-                return _targetCacheByName.TryGetValue(request.Target.m_TargetShapeName, out targetCache);
-            }
-
-            targetCache = null;
-            return false;
-        }
-
-        #endregion
-
-        #region Cache Management
-
-        private void RebuildTargetCaches()
-        {
-            // Cache rebuilds are coarse on purpose. Refresh already knows when either the preview mesh
-            // topology or the authoring configuration changed, so rebuilding everything in one pass keeps
-            // the implementation simple and guarantees OnFrame never has to validate names or definitions.
-            ClearTargetCaches();
-
-            Mesh sourceMesh = _sourceRenderer.sharedMesh;
-            Mesh previewMesh = _previewData.Mesh;
-            if (sourceMesh == null || previewMesh == null)
-            {
-                return;
-            }
-
-            CacheGeneratedBlendShapeIndices(sourceMesh.blendShapeCount, previewMesh.blendShapeCount);
-
-            TargetShape[] targetShapes = _component.m_TargetShapes;
-            if (targetShapes == null || targetShapes.Length == 0)
-            {
-                return;
-            }
-
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup =
-                BuildDefinitionLookup(_component.m_BlendShapeDefinitions);
-
-            for (int i = 0; i < targetShapes.Length; i++)
-            {
-                TargetCache targetCache = BuildTargetCache(previewMesh, targetShapes[i], i, definitionLookup);
-                if (targetCache == null)
-                {
-                    continue;
-                }
-
-                _targetCacheByComponentIndex[i] = targetCache;
-                if (_targetCacheByName.ContainsKey(targetCache.TargetName))
-                {
-                    continue;
-                }
-
-                _targetCacheByName.Add(targetCache.TargetName, targetCache);
-                _targetCaches.Add(targetCache);
-            }
-        }
-
-        private void ClearTargetCaches()
-        {
-            _scratchWeights.Clear();
-            _targetCacheByName.Clear();
-            _targetCacheByComponentIndex.Clear();
-            _targetCaches.Clear();
-            _generatedBlendShapeIndices.Clear();
-        }
-
-        private void CacheGeneratedBlendShapeIndices(int sourceBlendShapeCount, int previewBlendShapeCount)
-        {
-            // PreviewMeshBuilder appends generated .inv/.add shapes after the original mesh range.
-            // Caching that appended range once avoids scanning the mesh or rebuilding a dictionary
-            // just to clear preview-only weights every frame.
-            for (int i = sourceBlendShapeCount; i < previewBlendShapeCount; i++)
-            {
-                _generatedBlendShapeIndices.Add(i);
-            }
-        }
-
-        private static TargetCache BuildTargetCache(
-            Mesh previewMesh,
-            TargetShape targetShape,
-            int componentTargetIndex,
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup)
-        {
-            if (previewMesh == null ||
-                targetShape == null ||
-                string.IsNullOrEmpty(targetShape.m_TargetShapeName))
-            {
-                return null;
-            }
-
-            int targetBlendShapeIndex = previewMesh.GetBlendShapeIndex(targetShape.m_TargetShapeName);
-            if (targetBlendShapeIndex < 0)
-            {
-                return null;
-            }
-
-            // Invalid targets are filtered out once during cache build. After that, OnFrame can
-            // trust every cached target and stay free of string lookups and structural checks.
-            return new TargetCache
-            {
-                ComponentTargetIndex = componentTargetIndex,
-                TargetName = targetShape.m_TargetShapeName,
-                TargetBlendShapeIndex = targetBlendShapeIndex,
-                TargetWeight = targetShape.m_Weight,
-                InverseEntries = BuildInverseEntryCaches(previewMesh, targetShape, definitionLookup),
-                AdditiveEntries = BuildAdditiveEntryCaches(previewMesh, targetShape.m_AdditiveBlendData)
-            };
-        }
-
-        private static InverseEntryCache[] BuildInverseEntryCaches(
-            Mesh previewMesh,
-            TargetShape targetShape,
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup)
-        {
-            if (previewMesh == null || targetShape?.m_BlendData == null || targetShape.m_BlendData.Length == 0)
-            {
-                return Array.Empty<InverseEntryCache>();
-            }
-
-            // Resolve global definitions once during cache build. Calling GetBlendData in OnFrame would
-            // re-expand authoring data every frame, which is exactly what this optimization avoids.
-            IReadOnlyList<BlendData> resolvedBlendData = targetShape.GetBlendData(definitionLookup);
-            if (resolvedBlendData == null || resolvedBlendData.Count == 0)
-            {
-                return Array.Empty<InverseEntryCache>();
-            }
-
-            var entries = new List<InverseEntryCache>(resolvedBlendData.Count);
-            foreach (BlendData data in resolvedBlendData)
-            {
-                if (data == null || string.IsNullOrEmpty(data.m_TargetShapeName))
-                {
-                    continue;
-                }
-
-                if (!HasAnyWeight(data))
-                {
-                    continue;
-                }
-
-                // All native GetBlendShapeIndex(string) calls and suffix-name construction are moved
-                // here so the steady-state frame loop never pays repeated O(n) name resolution costs.
-                int baseIndex = previewMesh.GetBlendShapeIndex(data.m_TargetShapeName);
-                if (baseIndex < 0)
-                {
-                    continue;
-                }
-
-                string rightName = data.m_TargetShapeName + ".inv.R";
-                string leftName = data.m_TargetShapeName + ".inv.L";
-                int rightIndex = previewMesh.GetBlendShapeIndex(rightName);
-                int leftIndex = previewMesh.GetBlendShapeIndex(leftName);
-                if (rightIndex < 0 || leftIndex < 0)
-                {
-                    continue;
-                }
-
-                entries.Add(new InverseEntryCache
-                {
-                    BaseIndex = baseIndex,
-                    LeftIndex = leftIndex,
-                    RightIndex = rightIndex,
-                    LeftWeight = data.m_LeftWeight,
-                    RightWeight = data.m_RightWeight
-                });
-            }
-
-            return entries.Count == 0 ? Array.Empty<InverseEntryCache>() : entries.ToArray();
-        }
-
-        private static AdditiveEntryCache[] BuildAdditiveEntryCaches(Mesh previewMesh, BlendData[] additiveBlendData)
-        {
-            if (previewMesh == null || additiveBlendData == null || additiveBlendData.Length == 0)
-            {
-                return Array.Empty<AdditiveEntryCache>();
-            }
-
-            var entries = new List<AdditiveEntryCache>(additiveBlendData.Length);
-            foreach (BlendData data in additiveBlendData)
-            {
-                if (data == null || string.IsNullOrEmpty(data.m_TargetShapeName))
-                {
-                    continue;
-                }
-
-                if (!TryGetEffectiveAdditiveWeights(data, out float leftWeight, out float rightWeight))
-                {
-                    continue;
-                }
-
-                // Additive suffix resolution is also flattened up front. OnFrame receives only the
-                // left/right numeric targets and the final multipliers to accumulate.
-                string rightName = data.m_TargetShapeName + ".add.R";
-                string leftName = data.m_TargetShapeName + ".add.L";
-                int rightIndex = previewMesh.GetBlendShapeIndex(rightName);
-                int leftIndex = previewMesh.GetBlendShapeIndex(leftName);
-                if (rightIndex < 0 || leftIndex < 0)
-                {
-                    continue;
-                }
-
-                entries.Add(new AdditiveEntryCache
-                {
-                    LeftIndex = leftIndex,
-                    RightIndex = rightIndex,
-                    LeftWeight = leftWeight,
-                    RightWeight = rightWeight
-                });
-            }
-
-            return entries.Count == 0 ? Array.Empty<AdditiveEntryCache>() : entries.ToArray();
-        }
-
-        private static IReadOnlyDictionary<string, BlendShapeDefinition> BuildDefinitionLookup(
-            BlendShapeDefinition[] definitions)
-        {
-            if (definitions == null || definitions.Length == 0)
-            {
-                return null;
-            }
-
-            // One refresh-scoped lookup replaces repeated linear scans through global definitions when
-            // target caches resolve their effective BlendData payload.
-            var lookup = new Dictionary<string, BlendShapeDefinition>(definitions.Length, NameComparer);
-            foreach (BlendShapeDefinition definition in definitions)
-            {
-                if (definition == null || string.IsNullOrEmpty(definition.m_BlendShapeName))
-                {
-                    continue;
-                }
-
-                lookup[definition.m_BlendShapeName] = definition;
-            }
-
-            return lookup;
-        }
-
-        #endregion
-
-        #region Preview Mesh Management
-
-        /// <summary>
-        /// Computes which blend shapes need .inv shapes for the authored target configuration.
-        /// This stays stable while live source weights animate, which avoids mesh rebuild churn.
-        /// </summary>
-        private static HashSet<string> ComputeNeededInvShapes(FaceBlendShapeFixComponent component)
-        {
-            var result = new HashSet<string>(NameComparer);
-            if (component?.m_TargetShapes == null)
-            {
-                return result;
-            }
-
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup =
-                BuildDefinitionLookup(component.m_BlendShapeDefinitions);
-
-            foreach (TargetShape targetShape in component.m_TargetShapes)
-            {
-                if (targetShape?.m_BlendData == null || targetShape.m_BlendData.Length == 0)
-                {
-                    continue;
-                }
-
-                IReadOnlyList<BlendData> resolvedBlendData = targetShape.GetBlendData(definitionLookup);
-                if (resolvedBlendData == null)
-                {
-                    continue;
-                }
-
-                foreach (BlendData data in resolvedBlendData)
-                {
-                    if (data == null || string.IsNullOrEmpty(data.m_TargetShapeName) || !HasAnyWeight(data))
-                    {
-                        continue;
-                    }
-
-                    result.Add(data.m_TargetShapeName);
-                }
-            }
-
-            return result;
-        }
-
-        /// <summary>
-        /// Computes which blend shapes need .add shapes (from additive blend data)
-        /// </summary>
-        private static HashSet<string> ComputeNeededAddShapes(FaceBlendShapeFixComponent component)
-        {
-            var result = new HashSet<string>(NameComparer);
-            if (component?.m_TargetShapes == null)
-            {
-                return result;
-            }
-
-            foreach (TargetShape targetShape in component.m_TargetShapes)
-            {
-                if (targetShape?.m_AdditiveBlendData == null)
-                {
-                    continue;
-                }
-
-                foreach (BlendData data in targetShape.m_AdditiveBlendData)
-                {
-                    if (!string.IsNullOrEmpty(data?.m_TargetShapeName) &&
-                        TryGetEffectiveAdditiveWeights(data, out _, out _))
-                    {
-                        result.Add(data.m_TargetShapeName);
-                    }
-                }
-            }
-            return result;
-        }
-
-        private static bool HasAnyWeight(BlendData data)
-        {
-            if (data == null)
-            {
-                return false;
-            }
-
-            return !Mathf.Approximately(data.m_Weight, 0f) ||
-                   !Mathf.Approximately(data.m_LeftWeight, 0f) ||
-                   !Mathf.Approximately(data.m_RightWeight, 0f);
-        }
-
-        private static string FormatMeshRebuildReason(
-            bool previewMeshMissing,
-            bool sourceMeshChanged,
-            bool meshAspectChanged,
-            bool smoothWidthChanged)
-        {
-            var reasons = new List<string>(4);
-            if (previewMeshMissing)
-            {
-                reasons.Add("previewMeshMissing");
-            }
-
-            if (sourceMeshChanged)
-            {
-                reasons.Add("sourceMeshChanged");
-            }
-
-            if (meshAspectChanged)
-            {
-                reasons.Add("meshAspectChanged");
-            }
-
-            if (smoothWidthChanged)
-            {
-                reasons.Add("smoothWidthChanged");
-            }
-
-            return reasons.Count == 0 ? "none" : string.Join("|", reasons);
-        }
-
-        private static string FormatMissingInverseShapeEntries(
-            FaceBlendShapeFixComponent component,
-            HashSet<string> missingShapes,
-            int maxCount = 8)
-        {
-            if (component?.m_TargetShapes == null || missingShapes == null || missingShapes.Count == 0)
-            {
-                return "none";
-            }
-
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup =
-                BuildDefinitionLookup(component.m_BlendShapeDefinitions);
-            var entries = new List<string>(Math.Min(missingShapes.Count, maxCount));
-            int totalCount = 0;
-
-            for (int targetIndex = 0; targetIndex < component.m_TargetShapes.Length; targetIndex++)
-            {
-                TargetShape targetShape = component.m_TargetShapes[targetIndex];
-                BlendData[] blendDataArray = targetShape?.m_BlendData;
-                if (targetShape == null || blendDataArray == null)
-                {
-                    continue;
-                }
-
-                for (int dataIndex = 0; dataIndex < blendDataArray.Length; dataIndex++)
-                {
-                    BlendData data = blendDataArray[dataIndex];
-                    if (!TryResolveInverseBlendData(
-                            targetShape,
-                            data,
-                            definitionLookup,
-                            out BlendData effectiveData,
-                            out bool fromGlobalDefinition) ||
-                        string.IsNullOrEmpty(effectiveData.m_TargetShapeName) ||
-                        !missingShapes.Contains(effectiveData.m_TargetShapeName) ||
-                        !HasAnyWeight(effectiveData))
-                    {
-                        continue;
-                    }
-
-                    totalCount++;
-                    if (entries.Count >= maxCount)
-                    {
-                        continue;
-                    }
-
-                    entries.Add(
-                        $"target[{targetIndex}] '{FormatName(targetShape.m_TargetShapeName)}' " +
-                        $"m_BlendData[{dataIndex}] -> '{FormatName(effectiveData.m_TargetShapeName)}' " +
-                        $"({(fromGlobalDefinition ? "globalDefinition" : "local")}, {FormatWeights(effectiveData)})");
-                }
-            }
-
-            return FormatEntryList(entries, totalCount);
-        }
-
-        private static string FormatMissingAdditiveShapeEntries(
-            FaceBlendShapeFixComponent component,
-            HashSet<string> missingShapes,
-            int maxCount = 8)
-        {
-            if (component?.m_TargetShapes == null || missingShapes == null || missingShapes.Count == 0)
-            {
-                return "none";
-            }
-
-            var entries = new List<string>(Math.Min(missingShapes.Count, maxCount));
-            int totalCount = 0;
-
-            for (int targetIndex = 0; targetIndex < component.m_TargetShapes.Length; targetIndex++)
-            {
-                TargetShape targetShape = component.m_TargetShapes[targetIndex];
-                BlendData[] blendDataArray = targetShape?.m_AdditiveBlendData;
-                if (targetShape == null || blendDataArray == null)
-                {
-                    continue;
-                }
-
-                for (int dataIndex = 0; dataIndex < blendDataArray.Length; dataIndex++)
-                {
-                    BlendData data = blendDataArray[dataIndex];
-                    if (data == null ||
-                        string.IsNullOrEmpty(data.m_TargetShapeName) ||
-                        !missingShapes.Contains(data.m_TargetShapeName) ||
-                        !TryGetEffectiveAdditiveWeights(data, out float leftWeight, out float rightWeight))
-                    {
-                        continue;
-                    }
-
-                    totalCount++;
-                    if (entries.Count >= maxCount)
-                    {
-                        continue;
-                    }
-
-                    entries.Add(
-                        $"target[{targetIndex}] '{FormatName(targetShape.m_TargetShapeName)}' " +
-                        $"m_AdditiveBlendData[{dataIndex}] -> '{FormatName(data.m_TargetShapeName)}' " +
-                        $"(L={leftWeight:F3}, R={rightWeight:F3})");
-                }
-            }
-
-            return FormatEntryList(entries, totalCount);
-        }
-
-        private static bool TryResolveInverseBlendData(
-            TargetShape targetShape,
-            BlendData data,
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup,
-            out BlendData effectiveData,
-            out bool fromGlobalDefinition)
-        {
-            effectiveData = null;
-            fromGlobalDefinition = false;
-            if (targetShape == null || data == null || string.IsNullOrEmpty(data.m_TargetShapeName))
-            {
-                return false;
-            }
-
-            if (data.m_TargetShapeName == targetShape.m_TargetShapeName)
-            {
-                return false;
-            }
-
-            if (definitionLookup != null &&
-                definitionLookup.TryGetValue(data.m_TargetShapeName, out BlendShapeDefinition definition))
-            {
-                if (definition.m_Protected)
-                {
-                    return false;
-                }
-
-                if (targetShape.m_UseGlobalDefinitions)
-                {
-                    effectiveData = definition.ResolveBlendData(targetShape.m_TargetShapeType);
-                    fromGlobalDefinition = true;
-                    return effectiveData != null;
-                }
-            }
-
-            effectiveData = data;
-            return true;
-        }
-
-        private static bool TryGetEffectiveAdditiveWeights(BlendData data, out float leftWeight, out float rightWeight)
-        {
-            leftWeight = 0f;
-            rightWeight = 0f;
-            if (data == null)
-            {
-                return false;
-            }
-
-            leftWeight = data.m_SplitLeftRight ? data.m_LeftWeight : data.m_Weight;
-            rightWeight = data.m_SplitLeftRight ? data.m_RightWeight : data.m_Weight;
-            return !Mathf.Approximately(leftWeight, 0f) || !Mathf.Approximately(rightWeight, 0f);
-        }
-
-        private static string FormatEntryList(List<string> entries, int totalCount)
-        {
-            if (entries == null || totalCount == 0)
-            {
-                return "none";
-            }
-
-            return totalCount > entries.Count
-                ? $"{string.Join("; ", entries)} (+{totalCount - entries.Count} more)"
-                : string.Join("; ", entries);
-        }
-
-        private static string FormatWeights(BlendData data)
-        {
-            return $"w={data.m_Weight:F3}, L={data.m_LeftWeight:F3}, R={data.m_RightWeight:F3}";
-        }
-
-        private static string FormatName(string value)
-        {
-            return string.IsNullOrEmpty(value) ? "<empty>" : value;
-        }
-
-        private static HashSet<string> GetMissingShapes(HashSet<string> available, HashSet<string> required)
-        {
-            if (required == null || required.Count == 0)
-            {
-                return new HashSet<string>(NameComparer);
-            }
-
-            if (available == null || available.Count == 0)
-            {
-                return CloneShapeSet(required);
-            }
-
-            var missing = new HashSet<string>(required, NameComparer);
-            missing.ExceptWith(available);
-            return missing;
-        }
-
-        private static string FormatShapeSet(HashSet<string> shapes, int maxCount = 8)
-        {
-            if (shapes == null || shapes.Count == 0)
-            {
-                return "none";
-            }
-
-            var names = new List<string>(Math.Min(shapes.Count, maxCount));
-            int count = 0;
-            foreach (string shapeName in shapes)
-            {
-                if (count >= maxCount)
-                {
-                    break;
-                }
-
-                names.Add(shapeName);
-                count++;
-            }
-
-            return shapes.Count > maxCount
-                ? $"{string.Join(", ", names)} (+{shapes.Count - maxCount} more)"
-                : string.Join(", ", names);
-        }
-
-        private static HashSet<string> CloneShapeSet(HashSet<string> source)
-        {
-            return source == null
-                ? new HashSet<string>(NameComparer)
-                : new HashSet<string>(source, NameComparer);
-        }
-
-        private static int ComputeConfigurationSignature(FaceBlendShapeFixComponent component)
-        {
-            // The signature intentionally covers authoring data that changes cached output even when
-            // the preview mesh topology stays the same. That lets Refresh skip cache rebuilds in the
-            // common steady-state case while still rebuilding immediately after edits or renames.
-            unchecked
-            {
-                int hash = 17;
-                AddHash(ref hash, component?.m_TargetShapes?.Length ?? 0);
-
-                if (component?.m_TargetShapes != null)
-                {
-                    foreach (TargetShape targetShape in component.m_TargetShapes)
-                    {
-                        if (targetShape == null)
-                        {
-                            AddHash(ref hash, -1);
-                            continue;
-                        }
-
-                        AddHash(ref hash, targetShape.m_TargetShapeName);
-                        AddHash(ref hash, targetShape.m_Weight);
-                        AddHash(ref hash, targetShape.m_UseGlobalDefinitions);
-                        AddHash(ref hash, (int)targetShape.m_TargetShapeType);
-                        AddHash(ref hash, targetShape.m_BlendData);
-                        AddHash(ref hash, targetShape.m_AdditiveBlendData);
-                    }
-                }
-
-                AddHash(ref hash, component?.m_BlendShapeDefinitions?.Length ?? 0);
-                if (component?.m_BlendShapeDefinitions != null)
-                {
-                    foreach (BlendShapeDefinition definition in component.m_BlendShapeDefinitions)
-                    {
-                        if (definition == null)
-                        {
-                            AddHash(ref hash, -1);
-                            continue;
-                        }
-
-                        AddHash(ref hash, definition.m_BlendShapeName);
-                        AddHash(ref hash, definition.m_LeftEyeWeight);
-                        AddHash(ref hash, definition.m_RightEyeWeight);
-                        AddHash(ref hash, definition.m_MouthWeight);
-                        AddHash(ref hash, definition.m_Protected);
-                    }
-                }
-
-                return hash;
-            }
-        }
-
-        private static void AddHash(ref int hash, BlendData[] blendDataArray)
-        {
-            AddHash(ref hash, blendDataArray?.Length ?? 0);
-            if (blendDataArray == null)
-            {
-                return;
-            }
-
-            foreach (BlendData data in blendDataArray)
-            {
-                if (data == null)
-                {
-                    AddHash(ref hash, -1);
-                    continue;
-                }
-
-                AddHash(ref hash, data.m_TargetShapeName);
-                AddHash(ref hash, data.m_Weight);
-                AddHash(ref hash, data.m_LeftWeight);
-                AddHash(ref hash, data.m_RightWeight);
-                AddHash(ref hash, data.m_SplitLeftRight);
-            }
-        }
-
-        private static void AddHash(ref int hash, string value)
-        {
-            hash = (hash * 31) + (value != null ? NameComparer.GetHashCode(value) : 0);
-        }
-
-        private static void AddHash(ref int hash, float value)
-        {
-            hash = (hash * 31) + value.GetHashCode();
-        }
-
-        private static void AddHash(ref int hash, int value)
-        {
-            hash = (hash * 31) + value;
-        }
-
-        private static void AddHash(ref int hash, bool value)
-        {
-            hash = (hash * 31) + (value ? 1 : 0);
-        }
-
-        private void RebuildPreviewMesh(HashSet<string> inverseShapes, HashSet<string> additiveShapes)
-        {
-            Mesh mesh = _sourceRenderer.sharedMesh;
-            if (_previewData.Mesh != null)
-            {
-                Object.DestroyImmediate(_previewData.Mesh);
-                _previewData.Mesh = null;
-            }
-
-            _previewData.InverseShapes = CloneShapeSet(inverseShapes);
-            _previewData.AdditiveShapes = CloneShapeSet(additiveShapes);
-            _previewData.SourceMesh = mesh;
-
-            if (mesh == null)
-            {
-                return;
-            }
-
-            // Rebuilds materialize the generated shapes required by the current authored config.
-            // Refresh may skip this work when the existing preview mesh already covers those names.
-            _previewData.Mesh = PreviewMeshBuilder.BuildPreviewMesh(mesh, inverseShapes, additiveShapes, _smoothWidth);
-        }
-
-        private void EnsureExplicitPreviewRequestReady()
-        {
-            Mesh currentSourceMesh = _sourceRenderer.sharedMesh;
-            if (currentSourceMesh == null)
-            {
-                return;
-            }
-
-            HashSet<string> neededInvShapes = ComputeNeededInvShapes(_component);
-            HashSet<string> neededAddShapes = ComputeNeededAddShapes(_component);
-            HashSet<string> missingInvShapes = GetMissingShapes(_previewData.InverseShapes, neededInvShapes);
-            HashSet<string> missingAddShapes = GetMissingShapes(_previewData.AdditiveShapes, neededAddShapes);
-            float currentSmoothWidth = _component.m_SmoothWidth;
-            bool previewMeshMissing = _previewData.Mesh == null;
-            bool sourceMeshChanged = _previewData.SourceMesh != currentSourceMesh;
-            bool smoothWidthChanged = Math.Abs(currentSmoothWidth - _smoothWidth) > float.Epsilon;
-            bool needsMeshRebuild =
-                previewMeshMissing ||
-                sourceMeshChanged ||
-                smoothWidthChanged;
-            bool needsMeshAppend =
-                !needsMeshRebuild &&
-                (missingInvShapes.Count > 0 || missingAddShapes.Count > 0);
-            int configurationSignature = ComputeConfigurationSignature(_component);
-            bool needsCacheRebuild =
-                needsMeshRebuild ||
-                needsMeshAppend ||
-                _configurationSignature != configurationSignature;
-
-            if (!needsCacheRebuild)
-            {
-                return;
-            }
-
-            _smoothWidth = currentSmoothWidth;
-            if (needsMeshRebuild)
-            {
-                RebuildPreviewMesh(neededInvShapes, neededAddShapes);
-            }
-            else if (needsMeshAppend)
-            {
-                AppendPreviewMesh(missingInvShapes, missingAddShapes);
-            }
-
-            _configurationSignature = configurationSignature;
-            RebuildTargetCaches();
-        }
-
-        private void AppendPreviewMesh(HashSet<string> inverseShapes, HashSet<string> additiveShapes)
-        {
-            if (_previewData.Mesh == null || _sourceRenderer.sharedMesh == null)
-            {
-                return;
-            }
-
-            _previewData.InverseShapes ??= new HashSet<string>(NameComparer);
-            _previewData.AdditiveShapes ??= new HashSet<string>(NameComparer);
-            _previewData.InverseShapes.UnionWith(inverseShapes);
-            _previewData.AdditiveShapes.UnionWith(additiveShapes);
-            _previewData.SourceMesh = _sourceRenderer.sharedMesh;
-
-            PreviewMeshBuilder.AppendPreviewShapes(
-                _sourceRenderer.sharedMesh,
-                _previewData.Mesh,
-                inverseShapes,
-                additiveShapes,
-                _smoothWidth);
-        }
-
-        #endregion
     }
 }
-
 #endif

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using Triturbo.FaceBlendShapeFix.Runtime;
@@ -42,7 +41,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         private bool _componentSettingsFoldout = true;
         private bool _editorSettingsFoldout = false;
         private readonly Dictionary<string, bool> _categoryFoldoutState = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-
         private string _renamingCategoryKey = null;
         private string _renamingCategoryNewName = "";
 
@@ -299,15 +297,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                     }
 
                     EditorGUI.BeginChangeCheck();
-                    bool diagnosticsLoggingEnabled = EditorGUILayout.Toggle(
-                        FaceBlendShapeFixEditorSettings.DiagnosticsLoggingContent,
-                        FaceBlendShapeFixEditorSettings.DiagnosticsLoggingEnabled);
-                    if (EditorGUI.EndChangeCheck())
-                    {
-                        FaceBlendShapeFixEditorSettings.DiagnosticsLoggingEnabled = diagnosticsLoggingEnabled;
-                    }
-
-                    EditorGUI.BeginChangeCheck();
                     bool enableBlendDataScroll = EditorGUILayout.Toggle(
                         FaceBlendShapeFixEditorSettings.BlendDataScrollEnabledContent,
                         FaceBlendShapeFixEditorSettings.BlendDataScrollEnabled);
@@ -325,6 +314,27 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                         if (EditorGUI.EndChangeCheck())
                         {
                             FaceBlendShapeFixEditorSettings.BlendDataScrollHeight = blendDataScrollHeight;
+                        }
+                    }
+
+                    EditorGUI.BeginChangeCheck();
+                    bool enableDefinitionScroll = EditorGUILayout.Toggle(
+                        FaceBlendShapeFixEditorSettings.DefinitionScrollEnabledContent,
+                        FaceBlendShapeFixEditorSettings.DefinitionScrollEnabled);
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        FaceBlendShapeFixEditorSettings.DefinitionScrollEnabled = enableDefinitionScroll;
+                    }
+
+                    using (new EditorGUI.DisabledScope(!FaceBlendShapeFixEditorSettings.DefinitionScrollEnabled))
+                    {
+                        EditorGUI.BeginChangeCheck();
+                        float definitionScrollHeight = EditorGUILayout.DelayedFloatField(
+                            FaceBlendShapeFixEditorSettings.DefinitionScrollHeightContent,
+                            FaceBlendShapeFixEditorSettings.DefinitionScrollHeight);
+                        if (EditorGUI.EndChangeCheck())
+                        {
+                            FaceBlendShapeFixEditorSettings.DefinitionScrollHeight = definitionScrollHeight;
                         }
                     }
                 }
@@ -567,9 +577,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 {
                     foreach (int index in group.Indices)
                     {
-                        //targetShapeDrawer.Draw(targetShapesProp, index);
                         _targetShapeArrayDrawer.OnGUI(index);
-                        
                         EditorGUILayout.Space();
                     }
                 }
@@ -1254,6 +1262,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         {
             ProcessCompletedBlendShapeSync();
             TryStartQueuedBlendShapeSync();
+            _blendShapeDefinitionDrawer?.TickThumbnailCapture();
         }
 
         private void QueueBlendShapeSync(
@@ -1449,21 +1458,15 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
             if (!applied)
             {
-                LogBlendShapeSyncProfile(request, result, applied, 0d);
                 return;
             }
 
-            Stopwatch applyStopwatch = Stopwatch.StartNew();
             ApplyBlendShapeSyncResult(request, result);
-            applyStopwatch.Stop();
-
-            LogBlendShapeSyncProfile(request, result, applied, applyStopwatch.Elapsed.TotalMilliseconds);
         }
 
         private BlendShapeDataUtil.BackgroundBlendShapeSyncRequest BuildBlendShapeSyncRequest(
             IReadOnlyCollection<string> requestedShapeNames)
         {
-            Stopwatch stopwatch = Stopwatch.StartNew();
             if (component == null || component.TargetRenderer == null || component.TargetRenderer.sharedMesh == null)
             {
                 return null;
@@ -1505,8 +1508,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 return null;
             }
-
-            request.RequestedShapeCount = requestedShapeIndices.Count;
 
             var requiredDeltaIndices = new HashSet<int>();
             var existingDefinitionNames = new HashSet<string>(
@@ -1647,44 +1648,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 return null;
             }
 
-            stopwatch.Stop();
-            request.MeshReadMilliseconds = stopwatch.Elapsed.TotalMilliseconds;
             return request;
-        }
-
-        private void LogBlendShapeSyncProfile(
-            BlendShapeDataUtil.BackgroundBlendShapeSyncRequest request,
-            BlendShapeDataUtil.BackgroundBlendShapeSyncResult result,
-            bool applied,
-            double applyMilliseconds)
-        {
-            if (request == null || result == null)
-            {
-                return;
-            }
-
-            int blendDataRequestCount = 0;
-            foreach (BlendShapeDataUtil.BackgroundTargetShapeBlendDataRequest targetShapeRequest in request.TargetShapeRequests)
-            {
-                if (targetShapeRequest != null)
-                {
-                    blendDataRequestCount += targetShapeRequest.MissingBlendData.Count;
-                }
-            }
-
-            double totalMilliseconds = request.MeshReadMilliseconds +
-                result.CalculationMilliseconds +
-                applyMilliseconds;
-            FaceBlendShapeFixDiagnostics.LogIfSlow(
-                "BlendShape sync profile",
-                totalMilliseconds,
-                $"(applied={applied}, requestedShapes={request.RequestedShapeCount}, " +
-                $"definitionRequests={request.DefinitionRequests.Count}, " +
-                $"blendDataRequests={blendDataRequestCount}, " +
-                $"cachedDeltaReads={request.DeltaVerticesByShapeIndex.Count}) " +
-                $"read mesh cost: {request.MeshReadMilliseconds:F2} ms, " +
-                $"calculation cost: {result.CalculationMilliseconds:F2} ms, " +
-                $"apply cost: {applyMilliseconds:F2} ms");
         }
 
         private void ApplyBlendShapeSyncResult(

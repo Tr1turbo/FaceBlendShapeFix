@@ -518,6 +518,7 @@ namespace Triturbo.FaceBlendShapeFix.Runtime
     public class AvatarObjectReference<T> : AvatarObjectReference where T : Component
     {
         [SerializeField] internal T targetObject;
+        public T TargetObject => targetObject;
 
         private long _cachedSequence = long.MinValue;
         private bool _hasCachedResult;

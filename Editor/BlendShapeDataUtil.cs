@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using Triturbo.FaceBlendShapeFix.Runtime;
@@ -286,8 +285,6 @@ namespace Triturbo.FaceBlendShapeFix
             public NewActiveBlendShapeWeightMode CreationMode;
             public BlendShapeComparisonMode ComparisonMode = BlendShapeComparisonMode.Max;
             public Vector3[] Vertices;
-            public double MeshReadMilliseconds;
-            public int RequestedShapeCount;
             public Dictionary<int, Vector3[]> DeltaVerticesByShapeIndex = new();
             public List<int> EyeReferenceIndices = new();
             public List<int> MouthReferenceIndices = new();
@@ -318,7 +315,6 @@ namespace Triturbo.FaceBlendShapeFix
 
         internal sealed class BackgroundBlendShapeSyncResult
         {
-            public double CalculationMilliseconds;
             public List<BlendShapeDefinition> Definitions = new();
             public List<BackgroundTargetShapeBlendDataResult> TargetShapeResults = new();
         }
@@ -334,11 +330,9 @@ namespace Triturbo.FaceBlendShapeFix
         internal static BackgroundBlendShapeSyncResult AnalyzeBackgroundBlendShapeSync(
             BackgroundBlendShapeSyncRequest request)
         {
-            Stopwatch stopwatch = Stopwatch.StartNew();
             var result = new BackgroundBlendShapeSyncResult();
             if (request == null)
             {
-                result.CalculationMilliseconds = stopwatch.Elapsed.TotalMilliseconds;
                 return result;
             }
 
@@ -377,8 +371,6 @@ namespace Triturbo.FaceBlendShapeFix
                 }
             }
 
-            stopwatch.Stop();
-            result.CalculationMilliseconds = stopwatch.Elapsed.TotalMilliseconds;
             return result;
         }
 

@@ -36,16 +36,13 @@ namespace Triturbo.FaceBlendShapeFix.Runtime
         
         public bool IsProtected(IReadOnlyDictionary<string, BlendShapeDefinition> definitionLookup)
         {
-            if (definitionLookup == null || string.IsNullOrEmpty(m_TargetShapeName))
-            {
-                return false;
-            }
-        
-            if (definitionLookup.TryGetValue(m_TargetShapeName, out BlendShapeDefinition definition))
-            {
-                return definition.m_Protected;
-            }
-            return false;
+            return IsProtected(m_TargetShapeName, definitionLookup);
+        }
+
+        public static bool IsProtected(string name, IReadOnlyDictionary<string, BlendShapeDefinition> definitions)
+        {
+            return !string.IsNullOrEmpty(name) && definitions != null &&
+                   definitions.TryGetValue(name, out var definition) && definition != null && definition.m_Protected;
         }
     }
 }

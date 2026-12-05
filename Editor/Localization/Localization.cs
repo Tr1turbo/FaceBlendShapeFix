@@ -278,15 +278,30 @@ namespace Triturbo.FaceBlendShapeFix
             }
         }
 
-        private static void LoadLanguage(string languageCode)
+#if FBF_NDMF
+        internal static readonly nadena.dev.ndmf.localization.Localizer ConsoleLocalizer =
+            new("en-US", () => new List<(string, Func<string, string>)>
+            {
+                ("en-US", key => Lookup("en", key)),
+                ("ja-JP", key => Lookup("ja", key)),
+                ("zh-Hans", key => Lookup("zh_Hans", key)),
+                ("zh-Hant", key => Lookup("zh_Hant", key))
+            });
+
+        private static string Lookup(string language, string key) =>
+            GetLanguageStrings(language).TryGetValue(key, out var value) ? value : null;
+#endif
+
+        private static void LoadLanguage(string languageCode) => _currentStrings = GetLanguageStrings(languageCode);
+
+        private static Dictionary<string, string> GetLanguageStrings(string languageCode)
         {
             if (string.IsNullOrEmpty(languageCode))
                 languageCode = DefaultLanguage;
 
             if (_languageCache.TryGetValue(languageCode, out var cached))
             {
-                _currentStrings = cached;
-                return;
+                return cached;
             }
 
             var strings = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -322,7 +337,7 @@ namespace Triturbo.FaceBlendShapeFix
             }
 
             _languageCache[languageCode] = strings;
-            _currentStrings = strings;
+            return strings;
         }
 
         private static void ParseJson(string json, Dictionary<string, string> output)

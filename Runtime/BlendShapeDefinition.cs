@@ -14,6 +14,18 @@ namespace Triturbo.FaceBlendShapeFix.Runtime
 
         public BlendData ResolveBlendData(ShapeType targetShapeType)
         {
+            if (m_Protected)
+            {
+                return new BlendData
+                {
+                    m_TargetShapeName = m_BlendShapeName,
+                    m_Weight = 0f,
+                    m_LeftWeight = 0f,
+                    m_RightWeight = 0f,
+                    m_SplitLeftRight = false
+                };
+            }
+
             BlendData data;
             switch (targetShapeType)
             {

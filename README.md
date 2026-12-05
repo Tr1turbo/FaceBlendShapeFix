@@ -57,7 +57,7 @@ com.triturbo.face-blendshape-fix/
 │   ├── FaceBlendShapeFixPass.cs      # Build pass that bakes corrected shapes
 │   ├── MeshBlendShapeProcessor.cs    # Core mesh processing logic
 │   ├── PreviewMeshBuilder.cs         # Preview mesh generation
-│   ├── FaceBlendShapeFixPreviewFilter.cs  # NDMF preview integration
+│   ├── FaceBlendShapeFixPreviewFilter.cs  # NDMF preview for passive and explicit targets
 │   └── Inspector/                    # Custom editor UI
 │       ├── FaceBlendShapeFixEditor.cs     # Main inspector
 │       ├── TargetShapeArrayDrawer.cs      # Target shapes list UI
@@ -97,9 +97,7 @@ Uses NDMF (Non-Destructive Modular Framework):
 
 ## Preview System
 
-- `FaceBlendShapeFixPreviewFilter`: NDMF IRenderFilter for live preview
-- `ShapeBlendPreviewNode`: Handles per-frame preview updates
-- `PreviewMeshBuilder`: Creates temporary meshes with `.inv.L/.inv.R` and `.add.L/.add.R` shapes for real-time preview
+The build pass and preview filter resolve corrections through `BlendShapeFixPlan`. During passive preview edits, `FaceBlendShapeFixPreviewFilter` appends single-sided positive/negative compensation shapes (`__fbf.comp.pos` / `__fbf.comp.neg`, split into `.L`/`.R` only when needed) in-place on the preview mesh, shared across all visible targets by source and smooth width, and defers re-baking until explicit preview ends and inspection leaves the component/renderer. When passive preview is disabled, explicit preview runs purely via compensation shapes without full-mesh baking and discards the temporary mesh on exit.
 
 
 ## License

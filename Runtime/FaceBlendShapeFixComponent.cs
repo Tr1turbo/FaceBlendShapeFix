@@ -108,24 +108,37 @@ namespace Triturbo.FaceBlendShapeFix.Runtime
 
 
 
+        public static event Action<FaceBlendShapeFixComponent> PreviewTargetChanged;
+        public static event Action<FaceBlendShapeFixComponent> PreviewWeightChanged;
+
         private int _previewTargetIndex = -1;
         private float _previewWeight = 0f;
 
         public void BeginPreview(int targetIndex, float weight)
         {
+            bool targetChanged = _previewTargetIndex != targetIndex;
+            bool weightChanged = !_previewWeight.Equals(weight);
             _previewTargetIndex = targetIndex;
             _previewWeight = weight;
+            if (targetChanged) PreviewTargetChanged?.Invoke(this);
+            if (weightChanged) PreviewWeightChanged?.Invoke(this);
         }
 
         public void UpdateWeight(float weight)
         {
+            if (_previewWeight.Equals(weight)) return;
             _previewWeight = weight;
+            PreviewWeightChanged?.Invoke(this);
         }
 
         public void EndPreview()
         {
+            bool active = _previewTargetIndex >= 0;
             _previewTargetIndex = -1;
             _previewWeight = 0f;
+            if (!active) return;
+            PreviewTargetChanged?.Invoke(this);
+            PreviewWeightChanged?.Invoke(this);
         }
 
         public bool TryGetPreviewRequest(out PreviewRequest request)

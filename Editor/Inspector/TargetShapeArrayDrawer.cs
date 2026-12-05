@@ -245,7 +245,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             float previewMinimumWeight = 0f;
             if (_activeBlendShapes.Contains(currentName))
             {
-                EditorGUILayout.HelpBox(L.Get("editor.warning.blendshape_not_zero"), MessageType.Warning);
+                DrawNonZeroTargetWarning(currentName);
                 previewMinimumWeight = _blendShapeActivationObserver.GetWeight(currentName);
                 
                 if(displayedWeight < previewMinimumWeight)
@@ -395,13 +395,13 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                             Vector2 scrollPos = _blendDataScrollPositions.TryGetValue(scrollKey, out var pos) ? pos : Vector2.zero;
                             using (var scroll = new EditorGUILayout.ScrollViewScope(scrollPos, GUILayout.Height(scrollHeight), GUILayout.ExpandWidth(true)))
                             {
-                                isUpdated = DrawBlendDataList(activeIndices, targetIndex, blendDataArray);
+                                isUpdated = DrawBlendDataList(activeIndices, targetIndex, blendDataArray, blendDataVisibility._listHeight);
                                 _blendDataScrollPositions[scrollKey] = scroll.scrollPosition;
                             }
                         }
                         else
                         {
-                            isUpdated = DrawBlendDataList(activeIndices, targetIndex, blendDataArray);
+                            isUpdated = DrawBlendDataList(activeIndices, targetIndex, blendDataArray, blendDataVisibility._listHeight);
                             _blendDataScrollPositions.Remove(scrollKey);
                         }
 
@@ -411,15 +411,47 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                             InternalEditorUtility.RepaintAllViews();
                         }
                     }
-                    
-                    
-                    EditorGUILayout.LabelField($"Blend Data: {blendDataArray.arraySize}");
                 }
                 
             }
 
             DrawAdditionalBlendData(additionalBlendDataArrayProp, currentName);
             EditorGUILayout.EndVertical();
+        }
+
+        private void DrawNonZeroTargetWarning(string shapeName)
+        {
+            EditorGUILayout.HelpBox(L.Get("editor.warning.blendshape_not_zero"), MessageType.Warning);
+            Rect buttonRect = EditorGUI.IndentedRect(EditorGUILayout.GetControlRect());
+            Color prevBackground = GUI.backgroundColor;
+            GUI.backgroundColor = new Color(1f, 0.45f, 0.45f);
+            try
+            {
+                if (GUI.Button(buttonRect, L.G("editor.warning.blendshape_not_zero.reset")))
+                {
+                    ResetRendererBlendShapeWeight(shapeName);
+                }
+            }
+            finally
+            {
+                GUI.backgroundColor = prevBackground;
+            }
+        }
+
+        private void ResetRendererBlendShapeWeight(string shapeName)
+        {
+            SkinnedMeshRenderer smr = _component?.TargetRenderer;
+            Mesh mesh = smr ? smr.sharedMesh : null;
+            if (!smr || !mesh || string.IsNullOrEmpty(shapeName)) return;
+
+            int shapeIndex = mesh.GetBlendShapeIndex(shapeName);
+            if (shapeIndex < 0) return;
+
+            Undo.RecordObject(smr, "Reset Target BlendShape Weight to 0");
+            smr.SetBlendShapeWeight(shapeIndex, 0f);
+            EditorUtility.SetDirty(smr);
+            PrefabUtility.RecordPrefabInstancePropertyModifications(smr);
+            SceneView.RepaintAll();
         }
 
         /// <summary>
@@ -610,7 +642,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             }
 
             Rect rowRect = EditorGUILayout.GetControlRect();
-            float spacing = EditorGUIUtility.standardVerticalSpacing;
             GUIContent[] contents =
             {
                 SetAllZeroContent,
@@ -619,32 +650,38 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 AutoCalculateContent,
                 SetToGlobalContent
             };
-            GUIStyle buttonStyle = GUI.skin.button;
-            const float padding = 12f;
-            const float minWidth = 80f;
+            GUIStyle[] styles =
+            {
+                EditorStyles.miniButtonLeft,
+                EditorStyles.miniButtonMid,
+                EditorStyles.miniButtonMid,
+                EditorStyles.miniButtonMid,
+                EditorStyles.miniButtonRight
+            };
+            const float padding = 10f;
+            const float minWidth = 56f;
+            float effectiveMinWidth = Mathf.Min(minWidth, rowRect.width / contents.Length);
             float[] desiredWidths = new float[contents.Length];
+            float minTotal = 0f;
             for (int i = 0; i < contents.Length; i++)
             {
-                Vector2 size = buttonStyle.CalcSize(contents[i]);
-                desiredWidths[i] = Mathf.Max(minWidth, size.x + padding);
+                Vector2 size = styles[i].CalcSize(contents[i]);
+                desiredWidths[i] = Mathf.Max(effectiveMinWidth, size.x + padding);
+                minTotal += desiredWidths[i];
             }
 
-            float available = Mathf.Max(0f, rowRect.width - spacing * (contents.Length - 1));
-            float minTotal = desiredWidths.Sum();
-            float scale = minTotal > 0f ? available / minTotal : 1f;
+            float scale = minTotal > 0f ? rowRect.width / minTotal : 1f;
             float cursor = rowRect.x;
             float height = rowRect.height;
 
             Rect NextRect(int index)
             {
-                float width = Mathf.Max(minWidth, desiredWidths[index] * scale);
-                if (index == contents.Length - 1)
-                {
-                    width = Mathf.Max(0f, rowRect.xMax - cursor);
-                }
+                float width = index == contents.Length - 1
+                    ? Mathf.Max(0f, rowRect.xMax - cursor)
+                    : Mathf.Round(Mathf.Max(effectiveMinWidth, desiredWidths[index] * scale));
 
                 var rect = new Rect(cursor, rowRect.y, width, height);
-                cursor = rect.xMax + spacing;
+                cursor = rect.xMax;
                 return rect;
             }
 
@@ -654,24 +691,24 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             Rect autoCalcRect = NextRect(3);
             Rect setGlobalRect = NextRect(4);
 
-            if (GUI.Button(setZeroRect, SetAllZeroContent))
+            if (GUI.Button(setZeroRect, SetAllZeroContent, styles[0]))
             {
                 ApplyBlendDataWeights(targetShape, blendDataArray, _ => 0f, clearSplitLeftRight: true);
             }
 
-            if (GUI.Button(setOneRect, SetAllOneContent))
+            if (GUI.Button(setOneRect, SetAllOneContent, styles[1]))
             {
                 ApplyBlendDataWeights(targetShape, blendDataArray, _ => 1f, clearSplitLeftRight: true);
             }
 
-            if (GUI.Button(setNonZeroOneRect, SetNonZeroOneContent))
+            if (GUI.Button(setNonZeroOneRect, SetNonZeroOneContent, styles[2]))
             {
                 ApplyBlendDataWeights(targetShape, blendDataArray, value => Mathf.Approximately(value, 0f) ? 0f : 1f);
             }
 
             using (new EditorGUI.DisabledScope(!CanAutoCalculateBlendData(targetShape)))
             {
-                if (GUI.Button(autoCalcRect, AutoCalculateContent))
+                if (GUI.Button(autoCalcRect, AutoCalculateContent, styles[3]))
                 {
                     AutoCalculateBlendData(targetShape, blendDataArray);
                 }
@@ -679,7 +716,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
             using (new EditorGUI.DisabledScope(!HasGlobalDefinitions()))
             {
-                if (GUI.Button(setGlobalRect, SetToGlobalContent))
+                if (GUI.Button(setGlobalRect, SetToGlobalContent, styles[4]))
                 {
                     ShapeType targetShapeType = ShapeType.BothEyes;
                     SerializedProperty typeProp = targetShape?.FindPropertyRelative(nameof(TargetShape.m_TargetShapeType));
@@ -977,26 +1014,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         /// </summary>
         /// <returns>Dictionary keyed by blend shape name, or null if none exist.</returns>
         private IReadOnlyDictionary<string, BlendShapeDefinition> GetDefinitionLookup()
-        {
-            BlendShapeDefinition[] definitions = _component?.m_BlendShapeDefinitions;
-            if (definitions == null || definitions.Length == 0)
-            {
-                return null;
-            }
-
-            var lookup = new Dictionary<string, BlendShapeDefinition>(definitions.Length, StringComparer.Ordinal);
-            foreach (BlendShapeDefinition def in definitions)
-            {
-                if (def == null || string.IsNullOrEmpty(def.m_BlendShapeName))
-                {
-                    continue;
-                }
-
-                lookup[def.m_BlendShapeName] = def;
-            }
-
-            return lookup;
-        }
+            => MeshBlendShapeProcessor.BuildDefinitionLookup(_component?.m_BlendShapeDefinitions);
 
         /// <summary>
         /// Checks whether global blend shape definitions are configured on the component.
@@ -1017,22 +1035,8 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         /// <returns>True if the element is protected from edits.</returns>
         private static bool IsProtectedBlendData(IReadOnlyDictionary<string, BlendShapeDefinition> definitions, SerializedProperty element)
         {
-            if (definitions == null || element == null)
-            {
-                return false;
-            }
-        
-            SerializedProperty nameProp = element.FindPropertyRelative(nameof(BlendData.m_TargetShapeName));
-            string blendName = nameProp?.stringValue;
-            if (string.IsNullOrEmpty(blendName)) return false;
-
-
-            if (definitions.TryGetValue(blendName, out BlendShapeDefinition definition))
-            {
-                return definition.m_Protected;
-            }
-            
-            return false; 
+            var name = element?.FindPropertyRelative(nameof(BlendData.m_TargetShapeName))?.stringValue;
+            return BlendData.IsProtected(name, definitions);
         }
         
         #endregion
@@ -1045,27 +1049,35 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         /// <param name="targetIndex">Index of the target shape to draw.</param>
         /// <param name="blendDataArray">Serialized blend data array property.</param>
         /// <returns>True if any data was modified.</returns>
-        private bool DrawBlendDataList(List<int> activeIndices, int targetIndex, SerializedProperty blendDataArray)
+        private bool DrawBlendDataList(List<int> activeIndices, int targetIndex, SerializedProperty blendDataArray, float totalHeight)
         {
-            if (activeIndices.Count == 0)
+            TargetShape targetShape = _component.m_TargetShapes[targetIndex];
+            BlendData[] blendData = targetShape.m_BlendData;
+            if (blendData == null)
             {
-                return DrawBlendDataList(targetIndex, blendDataArray);
+                return false;
             }
+
             bool isUpdated = false;
             IReadOnlyDictionary<string, BlendShapeDefinition> definitions = GetDefinitionLookup();
-            foreach (int index in activeIndices)
-            {
-                if (_component.m_TargetShapes[targetIndex].m_BlendData.Length > index)
-                {
-                    var data = _component.m_TargetShapes[targetIndex].m_BlendData[index];
-                    bool isProtected = data.IsProtected(definitions);
-                    bool isSelf = _component.m_TargetShapes[targetIndex].m_TargetShapeName == data.m_TargetShapeName;
-                    
-                    //EditorGUI.BeginProperty(rect, GUIContent.none, blendDataArray.GetArrayElementAtIndex(index));
+            float spacing = EditorGUIUtility.standardVerticalSpacing;
+            float singleLine = EditorGUIUtility.singleLineHeight;
 
+            int count = activeIndices.Count == 0 ? blendData.Length : activeIndices.Count;
+            Rect areaRect = GUILayoutUtility.GetRect(0f, totalHeight, GUILayout.ExpandWidth(true));
+
+            float cursorY = areaRect.y;
+            for (int i = 0; i < count; i++)
+            {
+                if (i > 0) cursorY += spacing;
+                int index = activeIndices.Count == 0 ? i : activeIndices[i];
+                var data = index >= 0 && index < blendData.Length ? blendData[index] : null;
+                if (data != null)
+                {
+                    var (isSelf, isProtected, rowHeight) = Classify(targetShape, data, definitions);
+                    Rect rect = new Rect(areaRect.x, cursorY, areaRect.width, rowHeight);
                     if (isSelf)
                     {
-                        var rect = EditorGUILayout.GetControlRect(true);
                         var tooltip = L.Get("editor.blendshape_cannot_reset_itself");
                         using (new EditorGUI.DisabledScope(true))
                         {
@@ -1074,98 +1086,82 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                     }
                     else if (isProtected)
                     {
-                        var rect = EditorGUILayout.GetControlRect(true);
                         string tooltip = L.Get("editor.blendshape_is_protected");
                         using (new EditorGUI.DisabledScope(true))
                         {
-                            BlendDataDrawer.DrawProtected(rect,  EditorGUIUtility.IconContent("Locked"), new GUIContent(data.m_TargetShapeName, tooltip));
+                            BlendDataDrawer.DrawProtected(rect, EditorGUIUtility.IconContent("Locked"), new GUIContent(data.m_TargetShapeName, tooltip));
                         }
                     }
                     else
                     {
-                        var height = BlendDataDrawer.GetHeight(data);
-                        var rect = EditorGUILayout.GetControlRect(true, height);
                         EditorGUI.BeginChangeCheck();
-                        var newValue = BlendDataDrawer.Draw(rect, _component.m_TargetShapes[targetIndex].m_BlendData[index]);
+                        var newValue = BlendDataDrawer.Draw(rect, data);
                         if (EditorGUI.EndChangeCheck())
                         {
-                            Undo.RecordObject(blendDataArray.serializedObject.targetObject, 
-                                $"Modified {blendDataArray.propertyPath}[{index}] in {blendDataArray.serializedObject.targetObject.name}");
-                            _component.m_TargetShapes[targetIndex].m_BlendData[index] = newValue;
-                            blendDataArray.serializedObject.Update();
+                            ApplyBlendDataEdit(blendDataArray, index, newValue);
                             isUpdated = true;
                         }
                     }
-                    //EditorGUI.EndProperty();
+
+                    cursorY += rowHeight;
                 }
                 else
                 {
-                    SerializedProperty element = blendDataArray.GetArrayElementAtIndex(index);
-                    bool isProtected = IsProtectedBlendData(definitions, element);
-                    using (new EditorGUI.DisabledScope(isProtected))
+                    if (blendDataArray != null && index >= 0 && index < blendDataArray.arraySize)
                     {
-                        EditorGUILayout.PropertyField(element);
+                        Rect rect = new Rect(areaRect.x, cursorY, areaRect.width, singleLine);
+                        SerializedProperty element = blendDataArray.GetArrayElementAtIndex(index);
+                        bool isProtected = IsProtectedBlendData(definitions, element);
+                        using (new EditorGUI.DisabledScope(isProtected))
+                        {
+                            EditorGUI.PropertyField(rect, element);
+                        }
                     }
+                    cursorY += singleLine;
                 }
             }
-            
+
             return isUpdated;
         }
         
         
-        /// <summary>
-        /// Draws the blend data list for all entries when no active filter is applied.
-        /// </summary>
-        /// <param name="targetIndex">Index of the target shape to draw.</param>
-        /// <param name="blendDataArray">Serialized blend data array property.</param>
-        /// <returns>True if any data was modified.</returns>
-        private bool DrawBlendDataList(int targetIndex, SerializedProperty blendDataArray)
+        private static (bool Self, bool Protected, float Height) Classify(TargetShape target, BlendData data,
+            IReadOnlyDictionary<string, BlendShapeDefinition> definitions)
         {
-            bool isUpdated = false;
-            IReadOnlyDictionary<string, BlendShapeDefinition> definitions = GetDefinitionLookup();
-            
-            for (int index= 0; index < _component.m_TargetShapes[targetIndex].m_BlendData.Length; index++)
-            { 
-                var data = _component.m_TargetShapes[targetIndex].m_BlendData[index];
-                bool isProtected = data.IsProtected(definitions);
-                bool isSelf = _component.m_TargetShapes[targetIndex].m_TargetShapeName == data.m_TargetShapeName;
-                
-                if (isSelf)
-                {
-                    var rect = EditorGUILayout.GetControlRect(true);
-                    var tooltip = L.Get("editor.blendshape_cannot_reset_itself");
-                    using (new EditorGUI.DisabledScope(true))
-                    {
-                        BlendDataDrawer.DrawProtected(rect, EditorGUIUtility.IconContent("Dependency"), new GUIContent(data.m_TargetShapeName, tooltip));
-                    }
-                }
-                else if (isProtected)
-                {
-                    var rect = EditorGUILayout.GetControlRect(true);
-                    string tooltip = L.Get("editor.blendshape_is_protected");
-                    using (new EditorGUI.DisabledScope(true))
-                    {
-                        BlendDataDrawer.DrawProtected(rect,  EditorGUIUtility.IconContent("Locked"), new GUIContent(data.m_TargetShapeName, tooltip));
-                    }
-                }
-                else
-                {
-                    var height = BlendDataDrawer.GetHeight(data);
-                    var rect = EditorGUILayout.GetControlRect(true, height);
-                    EditorGUI.BeginChangeCheck();
-                    var newValue = BlendDataDrawer.Draw(rect,
-                        _component.m_TargetShapes[targetIndex].m_BlendData[index]);
-                    if (EditorGUI.EndChangeCheck())
-                    {
-                        Undo.RecordObject(blendDataArray.serializedObject.targetObject, $"Modified {blendDataArray.propertyPath}[{index}] in {blendDataArray.serializedObject.targetObject.name}");
-                        _component.m_TargetShapes[targetIndex].m_BlendData[index] = newValue;
-                        blendDataArray.serializedObject.Update();
-                        isUpdated = true;
-                    }
-                }
+            bool self = data != null && data.m_TargetShapeName == target.m_TargetShapeName;
+            bool locked = data != null && data.IsProtected(definitions);
+            return (self, locked, self || locked || data == null ? EditorGUIUtility.singleLineHeight : BlendDataDrawer.GetHeight(data));
+        }
+
+        private static void ApplyBlendDataEdit(
+            SerializedProperty blendDataArray,
+            int index,
+            BlendData newValue)
+        {
+            if (blendDataArray == null || index < 0 || index >= blendDataArray.arraySize)
+            {
+                return;
             }
-            
-            return isUpdated;
+
+            SerializedProperty element = blendDataArray.GetArrayElementAtIndex(index);
+            if (element == null)
+            {
+                return;
+            }
+
+            SerializedProperty splitProp = element.FindPropertyRelative(nameof(BlendData.m_SplitLeftRight));
+            SerializedProperty weightProp = element.FindPropertyRelative(nameof(BlendData.m_Weight));
+            SerializedProperty leftProp = element.FindPropertyRelative(nameof(BlendData.m_LeftWeight));
+            SerializedProperty rightProp = element.FindPropertyRelative(nameof(BlendData.m_RightWeight));
+
+            if (splitProp != null) splitProp.boolValue = newValue.m_SplitLeftRight;
+            if (weightProp != null) weightProp.floatValue = newValue.m_Weight;
+            if (leftProp != null) leftProp.floatValue = newValue.m_LeftWeight;
+            if (rightProp != null) rightProp.floatValue = newValue.m_RightWeight;
+
+            // Apply immediately through SerializedObject so Undo baseline & Prefab overrides are recorded
+            // and live preview reads the updated component value on this frame.
+            blendDataArray.serializedObject.ApplyModifiedProperties();
         }
 
         /// <summary>
@@ -1191,22 +1187,14 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 return 0f;
             }
 
-            float totalHeight = 0f;
-            foreach (int index in activeIndices)
+            var definitions = GetDefinitionLookup();
+            int count = activeIndices.Count == 0 ? blendDataArray.Length : activeIndices.Count;
+            float totalHeight = Mathf.Max(0, count - 1) * EditorGUIUtility.standardVerticalSpacing;
+            for (int i = 0; i < count; i++)
             {
-                if (index < 0 || index >= blendDataArray.Length)
-                {
-                    continue;
-                }
-
-                BlendData blendData = blendDataArray[index];
-                if (blendData == null)
-                {
-                    continue;
-                }
-
-                float propertyHeight = BlendDataDrawer.GetHeight(blendData);
-                totalHeight += propertyHeight + EditorGUIUtility.standardVerticalSpacing;
+                int index = activeIndices.Count == 0 ? i : activeIndices[i];
+                var data = index >= 0 && index < blendDataArray.Length ? blendDataArray[index] : null;
+                totalHeight += Classify(_component.m_TargetShapes[targetIndex], data, definitions).Height;
             }
 
             return totalHeight;
