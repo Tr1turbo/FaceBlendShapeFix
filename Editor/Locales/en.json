@@ -44,6 +44,15 @@
     "editor.dialog.no_blendshapes.message": "All inactive blendshapes are already added as TargetShapes, or there are no inactive blendshapes on the target renderer.",
     "editor.dialog.no_additional_blendshapes.message": "All blendshapes are already listed in Additional Blend Data, or the renderer has no blendshapes.",
 
+    "editor.dropdown.root_title": "BlendShapes",
+    "editor.dropdown.search_title": "Search",
+    "editor.dropdown.ndmf_title": "NDMF Preview",
+    "editor.dropdown.ndmf_submenu": "NDMF Preview ({0})",
+    "editor.dropdown.no_matches": "No matching blendshapes.",
+    "editor.dropdown.use_custom": "Use \"{0}\"",
+    "editor.dropdown.already_added": "Already added: \"{0}\"",
+    "editor.info.blendshape_not_on_mesh": "Not found on current mesh. If generated during NDMF build, the fix will still apply.",
+
     "editor.language": "Language",
 
     "editor.preview.enter": "Preview",

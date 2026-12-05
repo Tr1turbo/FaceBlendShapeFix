@@ -5,7 +5,6 @@ using System.Threading.Tasks;
 using Triturbo.FaceBlendShapeFix.Runtime;
 using UnityEngine;
 using UnityEditor;
-using UnityEditor.IMGUI.Controls;
 using Debug = UnityEngine.Debug;
 using L = Triturbo.FaceBlendShapeFix.Localization;
 
@@ -26,8 +25,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         private SerializedProperty newActiveBlendShapeWeightModeProp;
         private SerializedProperty categoryDatabasesProp;
         private SerializedProperty customCategoryNamesProp;
-
-        private readonly AdvancedDropdownState _addTargetShapeDropdownState = new AdvancedDropdownState();
 
         private bool _uncategorizedFoldoutState = true;
 
@@ -610,20 +607,52 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
         private void ShowAddTargetShapeDropdown(Rect buttonRect)
         {
-            var options = BuildAvailableTargetShapeOptions();
-            if (options.Count == 0)
-            {
-                EditorUtility.DisplayDialog(
-                    L.Get("editor.dialog.no_blendshapes.title"),
-                    L.Get("editor.dialog.no_blendshapes.message"),
-                    L.Get("editor.ok"));
-                return;
-            }
-            var dropdown = new TargetShapeDropdown(_addTargetShapeDropdownState, options, OnTargetShapeSelected);
-            dropdown.Show(buttonRect);
+            var existingTargets = GetExistingTargetShapeNames();
+            var options = BuildAvailableTargetShapeOptions(existingTargets);
+            var ndmfOptions = BuildAvailableNdmfTargetShapeOptions(existingTargets);
+            TargetShapeDropdown.Show(
+                buttonRect,
+                options,
+                OnTargetShapeSelected,
+                allowCustomInput: true,
+                existingNames: existingTargets,
+                ndmfOptions: ndmfOptions);
         }
 
-        private List<TargetShapeDropdown.Option> BuildAvailableTargetShapeOptions()
+        private List<TargetShapeDropdown.Option> BuildAvailableNdmfTargetShapeOptions(HashSet<string> existingTargets)
+        {
+            var result = new List<TargetShapeDropdown.Option>();
+#if FBF_NDMF
+            SkinnedMeshRenderer renderer = component?.TargetRenderer;
+            if (renderer == null)
+            {
+                return result;
+            }
+
+            IReadOnlyList<string> upstream = FaceBlendShapeFixPreviewState.GetUpstreamBlendShapes(renderer);
+            for (int i = 0; i < upstream.Count; i++)
+            {
+                string blendShapeName = upstream[i];
+                if (string.IsNullOrEmpty(blendShapeName) || existingTargets.Contains(blendShapeName))
+                {
+                    continue;
+                }
+
+                result.Add(new TargetShapeDropdown.Option(blendShapeName, blendShapeName, true));
+            }
+#endif
+            return result;
+        }
+
+        private HashSet<string> GetExistingTargetShapeNames()
+        {
+            return component?.m_TargetShapes?
+                .Select(t => t?.m_TargetShapeName)
+                .Where(n => !string.IsNullOrEmpty(n))
+                .ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        private List<TargetShapeDropdown.Option> BuildAvailableTargetShapeOptions(HashSet<string> existingTargets)
         {
             var result = new List<TargetShapeDropdown.Option>();
 
@@ -632,11 +661,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 return result;
             }
-
-            var existingTargets = component.m_TargetShapes?
-                .Select(t => t?.m_TargetShapeName)
-                .Where(n => !string.IsNullOrEmpty(n))
-                .ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
 
             for (int i = 0; i < mesh.blendShapeCount; i++)
             {
@@ -664,8 +688,18 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 return;
             }
 
-            Undo.RecordObject(component, "Add Target Shape");
             serializedObject.Update();
+            for (int i = 0; i < targetShapesProp.arraySize; i++)
+            {
+                var existing = targetShapesProp.GetArrayElementAtIndex(i);
+                string existingName = existing?.FindPropertyRelative(nameof(TargetShape.m_TargetShapeName))?.stringValue;
+                if (string.Equals(existingName, blendShapeName, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            Undo.RecordObject(component, "Add Target Shape");
 
             int insertIndex = targetShapesProp.arraySize;
             targetShapesProp.InsertArrayElementAtIndex(insertIndex);

@@ -1,9 +1,11 @@
 #if FBF_NDMF
+using System;
 using System.Collections.Generic;
 using nadena.dev.ndmf.preview;
 using Triturbo.FaceBlendShapeFix.Runtime;
 using UnityEditor;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace Triturbo.FaceBlendShapeFix
 {
@@ -16,6 +18,7 @@ namespace Triturbo.FaceBlendShapeFix
 
         internal static readonly PublishedValue<int> ExplicitPreviewActiveVersion = new(0);
         internal static readonly HashSet<FaceBlendShapeFixComponent> Active = new();
+        private static readonly Dictionary<SkinnedMeshRenderer, (object Owner, string[] Names)> UpstreamBlendShapes = new();
 
         static FaceBlendShapeFixPreviewState()
         {
@@ -71,9 +74,105 @@ namespace Triturbo.FaceBlendShapeFix
         private static void Stop()
         {
             Active.Clear();
+            UpstreamBlendShapes.Clear();
             ExplicitPreviewActiveVersion.Value++;
             ExplicitPreviewTargetVersion.Value++;
             SceneView.RepaintAll();
+        }
+
+        internal static void SetUpstreamBlendShapes(object owner, SkinnedMeshRenderer originalRenderer, Mesh incomingMesh)
+        {
+            PruneDestroyedUpstreamRenderers();
+            if (!originalRenderer)
+            {
+                return;
+            }
+
+            if (!incomingMesh || incomingMesh.blendShapeCount == 0)
+            {
+                ClearUpstreamBlendShapes(owner, originalRenderer);
+                return;
+            }
+
+            Mesh baseMesh = originalRenderer.sharedMesh;
+            List<string> extra = null;
+            int count = incomingMesh.blendShapeCount;
+            for (int i = 0; i < count; i++)
+            {
+                string name = incomingMesh.GetBlendShapeName(i);
+                if (string.IsNullOrEmpty(name) || name.StartsWith("__fbf.", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (baseMesh != null && baseMesh.GetBlendShapeIndex(name) >= 0)
+                {
+                    continue;
+                }
+
+                extra ??= new List<string>();
+                extra.Add(name);
+            }
+
+            if (extra != null && extra.Count > 0)
+            {
+                UpstreamBlendShapes[originalRenderer] = (owner, extra.ToArray());
+            }
+            else
+            {
+                ClearUpstreamBlendShapes(owner, originalRenderer);
+            }
+        }
+
+        internal static void ClearUpstreamBlendShapes(object owner, SkinnedMeshRenderer originalRenderer)
+        {
+            if (ReferenceEquals(originalRenderer, null))
+            {
+                return;
+            }
+
+            if (UpstreamBlendShapes.TryGetValue(originalRenderer, out var entry) &&
+                ReferenceEquals(entry.Owner, owner))
+            {
+                UpstreamBlendShapes.Remove(originalRenderer);
+            }
+        }
+
+        internal static IReadOnlyList<string> GetUpstreamBlendShapes(SkinnedMeshRenderer originalRenderer)
+        {
+            PruneDestroyedUpstreamRenderers();
+            if (originalRenderer && UpstreamBlendShapes.TryGetValue(originalRenderer, out var entry) && entry.Names != null)
+            {
+                return entry.Names;
+            }
+
+            return Array.Empty<string>();
+        }
+
+        private static void PruneDestroyedUpstreamRenderers()
+        {
+            if (UpstreamBlendShapes.Count == 0)
+            {
+                return;
+            }
+
+            List<SkinnedMeshRenderer> dead = null;
+            foreach (var key in UpstreamBlendShapes.Keys)
+            {
+                if (!key)
+                {
+                    dead ??= new List<SkinnedMeshRenderer>();
+                    dead.Add(key);
+                }
+            }
+
+            if (dead != null)
+            {
+                for (int i = 0; i < dead.Count; i++)
+                {
+                    UpstreamBlendShapes.Remove(dead[i]);
+                }
+            }
         }
 
         internal static SkinnedMeshRenderer ObserveTargetRenderer(ComputeContext context, FaceBlendShapeFixComponent component)

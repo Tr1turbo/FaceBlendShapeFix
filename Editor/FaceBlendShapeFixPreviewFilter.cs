@@ -116,8 +116,13 @@ namespace Triturbo.FaceBlendShapeFix
                 }
             }
 
+            if (!ReferenceEquals(_originalRenderer, original))
+            {
+                FaceBlendShapeFixPreviewState.ClearUpstreamBlendShapes(this, _originalRenderer);
+            }
             _originalRenderer = original;
             var incoming = proxy ? proxy.sharedMesh : null;
+            FaceBlendShapeFixPreviewState.SetUpstreamBlendShapes(this, original, incoming);
             _firstFrameAfterRefresh = true;
             WhatChanged = 0;
             context.Observe(_settleVersion);
@@ -537,6 +542,7 @@ namespace Triturbo.FaceBlendShapeFix
             _sourceDirtyCount = 0;
             _bakedPlan = null;
             _bakedTerms = null;
+            FaceBlendShapeFixPreviewState.ClearUpstreamBlendShapes(this, _originalRenderer);
             _originalRenderer = null;
             _appended.Clear();
             _scaleBases.Clear();

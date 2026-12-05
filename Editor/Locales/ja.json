@@ -44,6 +44,15 @@
     "editor.dialog.no_blendshapes.message": "すべての非アクティブなシェイプキーは既にシェイプキー修正対象として追加されているか、ターゲットレンダラーに非アクティブなシェイプキーがありません。",
     "editor.dialog.no_additional_blendshapes.message": "すべてのシェイプキーは既に追加ブレンドデータにリストされているか、レンダラーにシェイプキーがありません。",
 
+    "editor.dropdown.root_title": "BlendShapes",
+    "editor.dropdown.search_title": "検索結果",
+    "editor.dropdown.ndmf_title": "NDMF プレビュー",
+    "editor.dropdown.ndmf_submenu": "NDMF プレビュー ({0})",
+    "editor.dropdown.no_matches": "一致するシェイプキーがありません。",
+    "editor.dropdown.use_custom": "「{0}」を使用",
+    "editor.dropdown.already_added": "追加済み：「{0}」",
+    "editor.info.blendshape_not_on_mesh": "現在のメッシュにこのシェイプキーが見つかりません。NDMF ビルド時に生成される場合は自動的に修正が適用されます。",
+
     "editor.language": "言語",
 
     "editor.preview.enter": "プレビュー",

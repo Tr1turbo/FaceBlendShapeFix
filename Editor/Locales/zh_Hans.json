@@ -44,6 +44,15 @@
     "editor.dialog.no_blendshapes.message": "所有非活动的形态键已添加为目标形态，或目标渲染器上没有非活动的形态键。",
     "editor.dialog.no_additional_blendshapes.message": "所有形态键已列在附加混合数据中，或渲染器没有形态键。",
 
+    "editor.dropdown.root_title": "BlendShapes",
+    "editor.dropdown.search_title": "搜索结果",
+    "editor.dropdown.ndmf_title": "NDMF 预览",
+    "editor.dropdown.ndmf_submenu": "NDMF 预览 ({0})",
+    "editor.dropdown.no_matches": "没有匹配的形态键。",
+    "editor.dropdown.use_custom": "使用“{0}”",
+    "editor.dropdown.already_added": "已添加：“{0}”",
+    "editor.info.blendshape_not_on_mesh": "当前网格上未找到此形态键。如果在 NDMF 构建时生成，仍会自动应用修复。",
+
     "editor.language": "语言",
 
     "editor.preview.enter": "预览",

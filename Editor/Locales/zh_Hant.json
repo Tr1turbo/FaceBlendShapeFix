@@ -44,6 +44,15 @@
     "editor.dialog.no_blendshapes.message": "所有非作用中的型態鍵已新增為修復目標，或目標渲染器上沒有非作用中的型態鍵。",
     "editor.dialog.no_additional_blendshapes.message": "所有型態鍵已列在附加混合資料中，或渲染器沒有型態鍵。",
 
+    "editor.dropdown.root_title": "BlendShapes",
+    "editor.dropdown.search_title": "搜尋結果",
+    "editor.dropdown.ndmf_title": "NDMF 預覽",
+    "editor.dropdown.ndmf_submenu": "NDMF 預覽 ({0})",
+    "editor.dropdown.no_matches": "沒有符合的型態鍵。",
+    "editor.dropdown.use_custom": "使用「{0}」",
+    "editor.dropdown.already_added": "已新增：「{0}」",
+    "editor.info.blendshape_not_on_mesh": "目前網格上找不到此型態鍵。若在 NDMF 建置時生成，仍會自動套用修復。",
+
     "editor.language": "語言",
 
     "editor.preview.enter": "預覽",

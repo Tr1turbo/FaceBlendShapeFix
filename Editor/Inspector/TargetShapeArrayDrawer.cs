@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Linq;
 using Triturbo.FaceBlendShapeFix.Runtime;
 using UnityEditor;
-using UnityEditor.IMGUI.Controls;
 using UnityEditorInternal;
 using UnityEngine;
 using L = Triturbo.FaceBlendShapeFix.Localization;
@@ -24,9 +23,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
         /// <summary>Observer tracking active blend shape weights on the renderer.</summary>
         private readonly BlendShapeActivationObserver _blendShapeActivationObserver;
-
-        /// <summary>State object for the additional blend data dropdown.</summary>
-        private readonly AdvancedDropdownState _additionalBlendDataDropdownState = new AdvancedDropdownState();
 
         /// <summary>Cached reorderable lists for additional blend data, keyed by property path.</summary>
         private readonly Dictionary<string, ReorderableList> _additionalBlendDataLists = new();
@@ -239,6 +235,11 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
             
             string currentName = nameProp.stringValue;
+            Mesh targetMesh = _component?.TargetRenderer?.sharedMesh;
+            bool existsOnCurrentMesh = targetMesh != null &&
+                                       !string.IsNullOrEmpty(currentName) &&
+                                       targetMesh.GetBlendShapeIndex(currentName) >= 0;
+
             var shapeNameLabel = EditorGUI.BeginProperty(previewSliderRect, new GUIContent(currentName), targetShapeProp);
             float displayedWeight = isCurrentPreview ? previewWeight : 0f;
 
@@ -315,6 +316,12 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
             
             EditorGUI.EndProperty();
+
+            if (targetMesh != null && !existsOnCurrentMesh && !string.IsNullOrEmpty(currentName) &&
+                !ExistsOnUpstreamPreviewMesh(currentName))
+            {
+                EditorGUILayout.HelpBox(L.Get("editor.info.blendshape_not_on_mesh"), MessageType.Info);
+            }
             
             Widgets.SliderLayout(mainWeightProp, L.G("editor.main_weight"));
 
@@ -535,39 +542,80 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             SerializedProperty additionalBlendDataArray,
             string targetShapeName)
         {
-            var options = BuildAvailableAdditionalBlendDataOptions(additionalBlendDataArray, targetShapeName);
-            if (options.Count == 0)
-            {
-                EditorUtility.DisplayDialog(
-                    L.Get("editor.dialog.no_blendshapes.title"),
-                    L.Get("editor.dialog.no_additional_blendshapes.message"),
-                    L.Get("editor.ok"));
-                return;
-            }
+            var existingNames = GetExistingAdditionalBlendDataNames(additionalBlendDataArray, targetShapeName);
+            var options = BuildAvailableAdditionalBlendDataOptions(existingNames);
+            var ndmfOptions = BuildAvailableNdmfOptions(existingNames);
 
-            var dropdown = new TargetShapeDropdown(_additionalBlendDataDropdownState, options,
-                blendShapeName => AddAdditionalBlendData(additionalBlendDataArray, blendShapeName));
-            dropdown.Show(buttonRect);
+            TargetShapeDropdown.Show(
+                buttonRect,
+                options,
+                blendShapeName => AddAdditionalBlendData(targetShapeName, blendShapeName),
+                allowCustomInput: true,
+                existingNames: existingNames,
+                ndmfOptions: ndmfOptions);
         }
 
-        /// <summary>
-        /// Builds a list of blend shapes available to add as additional blend data.
-        /// </summary>
-        /// <param name="additionalBlendDataArray">Serialized array of additional blend data.</param>
-        /// <param name="targetShapeName">Name of the target shape to exclude.</param>
-        /// <returns>List of available blend shape options.</returns>
-        private List<TargetShapeDropdown.Option> BuildAvailableAdditionalBlendDataOptions(
-            SerializedProperty additionalBlendDataArray,
-            string targetShapeName)
+        private List<TargetShapeDropdown.Option> BuildAvailableNdmfOptions(HashSet<string> existingNames)
         {
             var options = new List<TargetShapeDropdown.Option>();
-            Mesh mesh = _component?.TargetRenderer?.sharedMesh;
-            if (mesh == null)
+#if FBF_NDMF
+            SkinnedMeshRenderer renderer = _component?.TargetRenderer;
+            if (renderer == null)
             {
                 return options;
             }
 
+            IReadOnlyList<string> upstream = FaceBlendShapeFixPreviewState.GetUpstreamBlendShapes(renderer);
+            for (int i = 0; i < upstream.Count; i++)
+            {
+                string blendShapeName = upstream[i];
+                if (string.IsNullOrEmpty(blendShapeName) || existingNames.Contains(blendShapeName))
+                {
+                    continue;
+                }
+
+                options.Add(new TargetShapeDropdown.Option(blendShapeName, blendShapeName, true));
+            }
+#endif
+            return options;
+        }
+
+        private bool ExistsOnUpstreamPreviewMesh(string blendShapeName)
+        {
+#if FBF_NDMF
+            SkinnedMeshRenderer renderer = _component?.TargetRenderer;
+            if (renderer == null || string.IsNullOrEmpty(blendShapeName))
+            {
+                return false;
+            }
+
+            IReadOnlyList<string> upstream = FaceBlendShapeFixPreviewState.GetUpstreamBlendShapes(renderer);
+            for (int i = 0; i < upstream.Count; i++)
+            {
+                if (string.Equals(upstream[i], blendShapeName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+#endif
+            return false;
+        }
+
+        private static HashSet<string> GetExistingAdditionalBlendDataNames(
+            SerializedProperty additionalBlendDataArray,
+            string targetShapeName)
+        {
             var existingNames = new HashSet<string>(StringComparer.Ordinal);
+            if (!string.IsNullOrEmpty(targetShapeName))
+            {
+                existingNames.Add(targetShapeName);
+            }
+
+            if (additionalBlendDataArray == null)
+            {
+                return existingNames;
+            }
+
             for (int i = 0; i < additionalBlendDataArray.arraySize; i++)
             {
                 var element = additionalBlendDataArray.GetArrayElementAtIndex(i);
@@ -578,12 +626,27 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 }
             }
 
+            return existingNames;
+        }
+
+        /// <summary>
+        /// Builds a list of blend shapes available to add as additional blend data.
+        /// </summary>
+        /// <param name="existingNames">Blend shape names to exclude from options.</param>
+        /// <returns>List of available blend shape options.</returns>
+        private List<TargetShapeDropdown.Option> BuildAvailableAdditionalBlendDataOptions(HashSet<string> existingNames)
+        {
+            var options = new List<TargetShapeDropdown.Option>();
+            Mesh mesh = _component?.TargetRenderer?.sharedMesh;
+            if (mesh == null)
+            {
+                return options;
+            }
+
             for (int i = 0; i < mesh.blendShapeCount; i++)
             {
                 string blendShapeName = mesh.GetBlendShapeName(i);
-                if (string.IsNullOrEmpty(blendShapeName) ||
-                    existingNames.Contains(blendShapeName) ||
-                    string.Equals(blendShapeName, targetShapeName, StringComparison.Ordinal))
+                if (string.IsNullOrEmpty(blendShapeName) || existingNames.Contains(blendShapeName))
                 {
                     continue;
                 }
@@ -595,25 +658,57 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         }
 
         /// <summary>
-        /// Adds a new entry to the additional blend data array with default values.
+        /// Adds a new entry to the additional blend data array for the specified target shape with default values.
+        /// Resolves the live target element by name and rechecks duplicates before inserting.
         /// </summary>
-        /// <param name="additionalBlendDataArray">Serialized array of additional blend data.</param>
+        /// <param name="targetShapeName">Name of the owning target shape.</param>
         /// <param name="blendShapeName">Name of the blend shape to add.</param>
-        private static void AddAdditionalBlendData(SerializedProperty additionalBlendDataArray, string blendShapeName)
+        private void AddAdditionalBlendData(string targetShapeName, string blendShapeName)
         {
-            if (additionalBlendDataArray == null || string.IsNullOrEmpty(blendShapeName))
+            if (_targetShapeArrayProp == null ||
+                string.IsNullOrEmpty(targetShapeName) ||
+                string.IsNullOrEmpty(blendShapeName) ||
+                string.Equals(targetShapeName, blendShapeName, StringComparison.Ordinal))
             {
                 return;
             }
 
-            SerializedObject serializedObject = additionalBlendDataArray.serializedObject;
-            if (serializedObject == null)
+            SerializedObject serializedObject = _targetShapeArrayProp.serializedObject;
+            if (serializedObject == null || serializedObject.targetObject == null)
             {
                 return;
+            }
+
+            serializedObject.Update();
+
+            SerializedProperty additionalBlendDataArray = null;
+            for (int i = 0; i < _targetShapeArrayProp.arraySize; i++)
+            {
+                SerializedProperty targetProp = _targetShapeArrayProp.GetArrayElementAtIndex(i);
+                string name = targetProp?.FindPropertyRelative(nameof(TargetShape.m_TargetShapeName))?.stringValue;
+                if (string.Equals(name, targetShapeName, StringComparison.Ordinal))
+                {
+                    additionalBlendDataArray = targetProp.FindPropertyRelative(nameof(TargetShape.m_AdditiveBlendData));
+                    break;
+                }
+            }
+
+            if (additionalBlendDataArray == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < additionalBlendDataArray.arraySize; i++)
+            {
+                SerializedProperty existing = additionalBlendDataArray.GetArrayElementAtIndex(i);
+                string existingName = existing?.FindPropertyRelative(nameof(BlendData.m_TargetShapeName))?.stringValue;
+                if (string.Equals(existingName, blendShapeName, StringComparison.Ordinal))
+                {
+                    return;
+                }
             }
 
             Undo.RecordObject(serializedObject.targetObject, "Add Additional Blend Data");
-            serializedObject.Update();
 
             int insertIndex = additionalBlendDataArray.arraySize;
             additionalBlendDataArray.InsertArrayElementAtIndex(insertIndex);
