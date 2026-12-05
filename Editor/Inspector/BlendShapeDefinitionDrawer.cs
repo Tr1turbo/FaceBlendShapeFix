@@ -613,13 +613,8 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 EditorGUI.DrawRect(bodyRect, bgColor);
             }
 
-            float clipMinY = float.NegativeInfinity;
-            float clipMaxY = float.PositiveInfinity;
-            if (Event.current.type == EventType.Repaint && TryGetVisibleRect(out Rect outerClip))
-            {
-                clipMinY = outerClip.yMin;
-                clipMaxY = outerClip.yMax;
-            }
+            Rect? outerScreenClip = TryGetVisibleRect(out var outerClip)
+                ? GUIUtility.GUIToScreenRect(outerClip) : (Rect?)null;
 
             // Capture outer labelWidth before entering ScrollViewScope so the inner scrollbar
             // never causes a 1-frame prefix label width twitch when expanding the foldout.
@@ -627,6 +622,8 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
 
             if (useScrollView)
             {
+                if (!outerScreenClip.HasValue)
+                    outerScreenClip = GUIUtility.GUIToScreenRect(new Rect(bodyRect.x, bodyRect.y, bodyRect.width, maxScrollHeight));
                 using (var scroll = new EditorGUILayout.ScrollViewScope(
                     _scrollPosition,
                     GUILayout.Height(maxScrollHeight),
@@ -637,10 +634,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                     EditorGUIUtility.labelWidth = outerLabelWidth;
                     try
                     {
-                        // Express the intersection of both viewports in scroll-content coordinates.
-                        float visibleMinY = _scrollPosition.y + Mathf.Max(0f, clipMinY - bodyRect.y);
-                        float visibleMaxY = _scrollPosition.y + Mathf.Min(maxScrollHeight, clipMaxY - bodyRect.y);
-                        DrawDefinitionListRows(totalHeight, useScrollView, visibleMinY, visibleMaxY, dividerColor);
+                        DrawDefinitionListRows(totalHeight, true, outerScreenClip, dividerColor);
                     }
                     finally
                     {
@@ -650,7 +644,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             }
             else
             {
-                DrawDefinitionListRows(totalHeight, useScrollView, clipMinY, clipMaxY, dividerColor);
+                DrawDefinitionListRows(totalHeight, false, outerScreenClip, dividerColor);
             }
 
             EditorGUILayout.EndVertical();
@@ -659,12 +653,19 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
         private void DrawDefinitionListRows(
             float totalHeight,
             bool useScrollView,
-            float clipMinY,
-            float clipMaxY,
+            Rect? outerScreenClip,
             Color dividerColor)
         {
             Rect contentAreaRect = GUILayoutUtility.GetRect(0f, totalHeight, _zeroMarginVerticalStyle, GUILayout.ExpandWidth(true));
-            bool repaintVisible = Event.current.type == EventType.Repaint && clipMinY < clipMaxY;
+            Rect clip = TryGetVisibleRect(out var inner) ? inner : contentAreaRect;
+            if (outerScreenClip.HasValue)
+            {
+                Rect outer = GUIUtility.ScreenToGUIRect(outerScreenClip.Value);
+                clip = Rect.MinMaxRect(Mathf.Max(clip.xMin, outer.xMin), Mathf.Max(clip.yMin, outer.yMin),
+                    Mathf.Min(clip.xMax, outer.xMax), Mathf.Min(clip.yMax, outer.yMax));
+            }
+            bool repaintVisible = Event.current.type == EventType.Repaint && clip.width > 0 && clip.height > 0;
+            bool pointerInClip = clip.Contains(Event.current.mousePosition);
             float padX = useScrollView ? 4f : 0f;
             float rowX = contentAreaRect.x + padX;
             float rowW = Mathf.Max(40f, contentAreaRect.width - padX * 2f);
@@ -675,7 +676,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 if (i > 0)
                 {
-                    if (repaintVisible && cursorY + 1f > clipMinY && cursorY < clipMaxY)
+                    if (repaintVisible && cursorY + 1f > clip.yMin && cursorY < clip.yMax)
                     {
                         EditorGUI.DrawRect(new Rect(rowX, cursorY, rowW, 1f), dividerColor);
                     }
@@ -692,8 +693,9 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                     if (definitionProp != null)
                     {
                         Rect elementRect = new Rect(rowX, cursorY, rowW, h);
-                        bool paintThumbnail = repaintVisible && elementEndY > clipMinY && cursorY < clipMaxY;
-                        DrawActiveDefinition(elementRect, definitionProp, paintThumbnail);
+                        bool blockClick = (Event.current.type == EventType.MouseDown || Event.current.type == EventType.ContextClick) && !pointerInClip;
+                        using (new EditorGUI.DisabledScope(blockClick))
+                            DrawActiveDefinition(elementRect, definitionProp, repaintVisible, pointerInClip, clip);
                     }
                 }
 
@@ -780,7 +782,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             return linesHeight;
         }
 
-        private void DrawActiveDefinition(Rect rect, SerializedProperty definitionProp, bool paintThumbnail)
+        private void DrawActiveDefinition(Rect rect, SerializedProperty definitionProp, bool paintThumbnail, bool pointerInClip, Rect clip)
         {
             SerializedProperty nameProp = definitionProp.FindPropertyRelative(nameof(BlendShapeDefinition.m_BlendShapeName));
             SerializedProperty leftProp = definitionProp.FindPropertyRelative(nameof(BlendShapeDefinition.m_LeftEyeWeight));
@@ -798,7 +800,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 float thumbY = rect.y + (rect.height - ThumbnailSize) * 0.5f;
                 Rect thumbRect = new Rect(rect.x + 2f, thumbY, ThumbnailSize, ThumbnailSize);
-                DrawThumbnail(thumbRect, shapeName, paintThumbnail);
+                DrawThumbnail(thumbRect, shapeName, paintThumbnail && clip.Overlaps(thumbRect), pointerInClip);
 
                 thumbOffset = ThumbnailSize + ThumbnailSpacing + 2f;
                 contentRect = new Rect(rect.x + thumbOffset, rect.y, Mathf.Max(80f, rect.width - thumbOffset), rect.height);
@@ -868,7 +870,8 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                         _splitEyeShapeNames.Add(shapeName);
                     }
 
-                    GUIContent eyeLabel = EditorGUI.BeginProperty(sliderRowRect, new GUIContent(L.Get("editor.definition.eye_weight")), leftProp);
+                    DrawLinkedEyeMenu(sliderRowRect, leftProp, rightProp);
+                    GUIContent eyeLabel = L.G("editor.definition.eye_weight");
                     EditorGUI.BeginChangeCheck();
                     float unified = EditorGUI.Slider(sliderRowRect, eyeLabel, leftVal, 0f, 1f);
                     if (EditorGUI.EndChangeCheck() && !isProtected)
@@ -876,7 +879,6 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                         leftProp.floatValue = unified;
                         rightProp.floatValue = unified;
                     }
-                    EditorGUI.EndProperty();
                 }
                 else
                 {
@@ -902,6 +904,39 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 EditorGUIUtility.labelWidth = prevLabelWidth;
             }
+        }
+
+        private static void DrawLinkedEyeMenu(Rect rect, SerializedProperty left, SerializedProperty right)
+        {
+            var evt = Event.current;
+            if (!GUI.enabled || evt.type != EventType.ContextClick || !rect.Contains(evt.mousePosition) ||
+                (!left.prefabOverride && !right.prefabOverride)) return;
+
+            var instance = left.serializedObject.targetObject;
+            var source = PrefabUtility.GetCorrespondingObjectFromSource(instance);
+            if (!source) return;
+            string assetPath = AssetDatabase.GetAssetPath(source);
+            var paths = new[] { left.propertyPath, right.propertyPath };
+            var menu = new GenericMenu();
+            menu.AddItem(L.G("editor.eye_pair.revert"), false, () => UpdateLinkedEyeOverrides(instance, paths, assetPath, false));
+            if (!PrefabUtility.IsPartOfImmutablePrefab(source) && AssetDatabase.IsOpenForEdit(assetPath))
+                menu.AddItem(L.G("editor.eye_pair.apply"), false, () => UpdateLinkedEyeOverrides(instance, paths, assetPath, true));
+            menu.ShowAsContext();
+            evt.Use();
+        }
+
+        private static void UpdateLinkedEyeOverrides(UnityEngine.Object instance, string[] paths, string assetPath, bool apply)
+        {
+            int undoGroup = Undo.GetCurrentGroup();
+            foreach (var path in paths)
+            {
+                using var serialized = new SerializedObject(instance);
+                var property = serialized.FindProperty(path);
+                if (property == null || !property.prefabOverride) continue;
+                if (apply) PrefabUtility.ApplyPropertyOverride(property, assetPath, InteractionMode.UserAction);
+                else PrefabUtility.RevertPropertyOverride(property, InteractionMode.UserAction);
+            }
+            Undo.CollapseUndoOperations(undoGroup);
         }
 
         private static void DrawMouthWeightSlider(ref Rect lineRect, SerializedProperty mouthProp, bool isProtected)
@@ -982,11 +1017,11 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             return true;
         }
 
-        private void DrawThumbnail(Rect thumbRect, string shapeName, bool paintThumbnail)
+        private void DrawThumbnail(Rect thumbRect, string shapeName, bool paintThumbnail, bool pointerInClip)
         {
             Event evt = Event.current;
             EventType evtType = evt != null ? evt.type : EventType.Repaint;
-            bool isHovered = evt != null && thumbRect.Contains(evt.mousePosition);
+            bool isHovered = pointerInClip && evt != null && thumbRect.Contains(evt.mousePosition);
 
             if (evtType == EventType.MouseMove)
             {
@@ -1430,8 +1465,8 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 _captureWeight = entry != null && !Mathf.Approximately(entry.CaptureMaxWeight, 0f)
                     ? entry.CaptureMaxWeight
                     : 100f;
-                _minWeight = Mathf.Min(0f, _captureWeight, rendererWeight);
-                _maxWeight = Mathf.Max(0f, _captureWeight, rendererWeight);
+                _minWeight = Mathf.Min(0f, entry?.AuthoredMinWeight ?? 0f, _captureWeight, rendererWeight);
+                _maxWeight = Mathf.Max(0f, entry?.AuthoredMaxWeight ?? 0f, _captureWeight, rendererWeight);
                 if (Mathf.Approximately(_minWeight, _maxWeight))
                 {
                     _maxWeight = 100f;

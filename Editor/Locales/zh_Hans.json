@@ -1,4 +1,8 @@
 {
+    "build.duplicate_target_shape": "多个组件修正同一个形态键",
+    "build.duplicate_target_shape:description": "在 {1} 的 {0} 上，{3} 的修正覆盖了 {2} 的设置。",
+    "editor.eye_pair.revert": "还原双眼权重",
+    "editor.eye_pair.apply": "将双眼权重应用到预制件",
     "language.name": "简体中文",
 
     "editor.settings": "设置",

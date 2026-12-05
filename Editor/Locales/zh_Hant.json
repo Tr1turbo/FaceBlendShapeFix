@@ -1,4 +1,8 @@
 {
+    "build.duplicate_target_shape": "多個組件修正同一個型態鍵",
+    "build.duplicate_target_shape:description": "在 {1} 的 {0} 上，{3} 的修正覆蓋了 {2} 的設定。",
+    "editor.eye_pair.revert": "還原雙眼權重",
+    "editor.eye_pair.apply": "將雙眼權重套用至 Prefab",
     "language.name": "繁體中文",
 
     "editor.settings": "設定",

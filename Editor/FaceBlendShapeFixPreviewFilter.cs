@@ -8,6 +8,7 @@ using Triturbo.FaceBlendShapeFix.Runtime;
 using UnityEditor;
 using UnityEngine;
 using Object = UnityEngine.Object;
+using static Triturbo.FaceBlendShapeFix.PreviewMeshBuilder;
 
 namespace Triturbo.FaceBlendShapeFix
 {
@@ -39,66 +40,64 @@ namespace Triturbo.FaceBlendShapeFix
         {
             bool passive = ObservePassive(context);
             if (!passive) context.Observe(FaceBlendShapeFixPreviewState.ExplicitPreviewActiveVersion);
-            return context.GetComponentsByType<FaceBlendShapeFixComponent>()
+            // Match the depth-first component order used by the avatar build pass.
+            var ordered = context.GetSceneRoots()
+                .SelectMany(root => context.GetComponentsInChildren<FaceBlendShapeFixComponent>(root, true))
                 .Where(component => component != null && context.ActiveAndEnabled(component))
-                .GroupBy(component => FaceBlendShapeFixPreviewState.ObserveTargetRenderer(context, component))
-                .Where(group => group.Key != null && (passive || group.Any(FaceBlendShapeFixPreviewState.Active.Contains)))
+                .Select(c => (FaceBlendShapeFixPreviewState.ObserveTargetRenderer(context, c), c));
+            return BlendShapeFixPlan.GroupComponents(ordered)
+                .Where(g => passive || g.Any(FaceBlendShapeFixPreviewState.Active.Contains))
 #if FBF_NDMF_1_15_1
-                .Select(group => RenderGroup.For(group.Key).WithData(group.ToImmutableList(), (a, b) => a.SequenceEqual(b)))
+                .Select(g => RenderGroup.For(g.Key).WithData(g.ToArray(), SameComponents))
 #else
-                .Select(group => RenderGroup.For(group.Key).WithData(group.ToImmutableList()))
+                .Select(g => RenderGroup.For(g.Key).WithData(g.ToArray()))
 #endif
                 .ToImmutableList();
         }
 
+#if FBF_NDMF_1_15_1
+        private static bool SameComponents(FaceBlendShapeFixComponent[] a, FaceBlendShapeFixComponent[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (!ReferenceEquals(a[i], b[i])) return false;
+            return true;
+        }
+#endif
+
         public Task<IRenderFilterNode> Instantiate(RenderGroup group, IEnumerable<(Renderer, Renderer)> proxyPairs,
             ComputeContext context)
         {
-            var node = new PreviewNode(group.GetData<ImmutableList<FaceBlendShapeFixComponent>>());
+            var node = new PreviewNode(group.GetData<FaceBlendShapeFixComponent[]>());
             return node.Refresh(proxyPairs, context, RenderAspects.Everything);
         }
     }
 
     internal sealed class PreviewNode : IRenderFilterNode
     {
-        private sealed class ActiveCompensateGroup
-        {
-            public int PosIndex = -1;
-            public int NegIndex = -1;
-            public bool IsSplit;
-            public readonly List<(int Target, BlendShapeFixPlan.Coefficients Current, Vector2 Baked)> Diffs = new();
-        }
+        private enum SettleState { Idle, Inspecting, Waiting, Requested }
 
-        internal static double ExternalSettleDelaySeconds = 1.0;
-        internal static double CapSettleDelaySeconds = 2.0;
-        internal static int MaxCompensateFrames = 64;
-
-        private readonly ImmutableList<FaceBlendShapeFixComponent> _components;
-        private readonly float[] _bakedSmoothWidths;
-        private readonly int[] _explicitTargets;
-        private readonly Dictionary<(int Source, float Width), ActiveCompensateGroup> _appended = new();
-        private readonly List<int> _zeroedCompensateIndices = new();
+        private readonly FaceBlendShapeFixComponent[] _components;
+        private readonly Dictionary<int, (FaceBlendShapeFixComponent Component, float Weight)> _explicitWeights = new();
+        private readonly Dictionary<int, float> _liveWeights = new();
+        private readonly Dictionary<int, FrameCurve> _curves = new();
+        private readonly Dictionary<int, ScaleBasis> _scaleBases = new();
+        private readonly Dictionary<(int Source, float Width), CompensateChannel> _appended = new();
         private readonly PreviewMeshBuilder.CompensateScratch _scratch = new();
         private readonly PublishedValue<int> _settleVersion = new(0);
         private SkinnedMeshRenderer _originalRenderer;
-        private Mesh _sourceMesh, _bakedMesh;
+        private Mesh _sourceMesh, _staticBakedMesh, _workingMesh;
         private BlendShapeFixPlan _bakedPlan;
         private Dictionary<(int Target, int Source, float Width), BlendShapeFixPlan.Coefficients> _bakedTerms;
-        private bool _bakedPassive;
-        private bool _initialized, _firstFrameAfterRefresh;
-        private bool _hasCompensations, _hasPendingDiffs;
-        private bool _watchingSelection, _watchingTimer, _settleRequested;
-        private int _compensateFrameCount;
+        private bool _bakedPassive, _firstFrameAfterRefresh, _refreshQueued, _lastClampWeights;
+        private SettleState _settle;
         private double _settleDeadline;
+        private bool CanSettle => _bakedPassive && (_scaleBases.Count + _appended.Count > 0)
+            && _explicitWeights.Count == 0 && !IsInspectingTargetOrComponents();
+        internal static double ExternalSettleDelaySeconds = 1.0;
         public RenderAspects WhatChanged { get; private set; }
 
-        internal PreviewNode(ImmutableList<FaceBlendShapeFixComponent> components)
-        {
-            _components = components;
-            _bakedSmoothWidths = new float[components.Count];
-            _explicitTargets = new int[components.Count];
-            for (int i = 0; i < _explicitTargets.Length; i++) _explicitTargets[i] = -1;
-        }
+        internal PreviewNode(FaceBlendShapeFixComponent[] components) => _components = components;
 
         public Task<IRenderFilterNode> Refresh(IEnumerable<(Renderer, Renderer)> proxyPairs, ComputeContext context,
             RenderAspects updatedAspects)
@@ -122,312 +121,348 @@ namespace Triturbo.FaceBlendShapeFix
             context.Observe(_settleVersion);
             context.Observe(FaceBlendShapeFixPreviewState.ExplicitPreviewTargetVersion);
             bool passive = FaceBlendShapeFixPreviewFilter.ObservePassive(context);
-            var scope = passive ? null : new HashSet<int>();
-            bool widthChanged = false;
-            for (int i = 0; i < _components.Count; i++)
-            {
-                var component = _components[i];
-                int explicitIndex = -1;
-                if (component)
-                {
-                    context.Observe(component);
-                    widthChanged |= component.m_SmoothWidth != _bakedSmoothWidths[i];
-                    if (incoming && component.TryGetPreviewRequest(out var req) && req.IsPreviewEnable &&
-                        !string.IsNullOrEmpty(req.Target?.m_TargetShapeName))
-                        explicitIndex = incoming.GetBlendShapeIndex(req.Target.m_TargetShapeName);
-                }
-                if (explicitIndex != _explicitTargets[i] || explicitIndex >= 0) WhatChanged |= RenderAspects.Shapes;
-                _explicitTargets[i] = explicitIndex;
-                if (explicitIndex >= 0) scope?.Add(explicitIndex);
-            }
-
+            if (_explicitWeights.Count != 0) WhatChanged |= RenderAspects.Shapes;
+            foreach (var target in _explicitWeights.Keys) _liveWeights.Remove(target);
+            foreach (var component in _components)
+                if (component) context.Observe(component);
+            ReadExplicitRequests(incoming);
             if (!incoming)
             {
+                if (_bakedPlan != null) WhatChanged |= RenderAspects.Mesh | RenderAspects.Shapes;
                 Dispose();
                 return Task.FromResult<IRenderFilterNode>(this);
             }
-
-            var current = BlendShapeFixPlan.Resolve(incoming, proxy, _components, onlyTargetIndices: scope);
-            bool resetNeeded = !_initialized || !ReferenceEquals(incoming, _sourceMesh) ||
-                               (updatedAspects & RenderAspects.Mesh) != 0 || widthChanged || passive != _bakedPassive;
-            if (resetNeeded)
+            if (_explicitWeights.Count != 0) WhatChanged |= RenderAspects.Shapes;
+            bool meshChanged = !ReferenceEquals(incoming, _sourceMesh) || (updatedAspects & RenderAspects.Mesh) != 0;
+            bool resetNeeded = meshChanged || _bakedPlan == null || passive != _bakedPassive;
+            if (meshChanged) _scratch.Clear();
+            if (resetNeeded || (updatedAspects & RenderAspects.Shapes) != 0) _liveWeights.Clear();
+            float? Lookup(int source, string name)
             {
-                if (passive)
-                {
-                    BakeStatic(incoming, current);
-                }
-                else
-                {
-                    ResetForExplicitOnly(incoming);
-                    UpdateCompensations(current, proxy);
-                }
-            }
-            else if (!passive)
-            {
-                UpdateCompensations(current, proxy);
-            }
-            else
-            {
-                bool changed = UpdateCompensations(current, proxy);
-                _hasPendingDiffs = changed;
-                if (_settleRequested)
-                {
-                    _settleRequested = false;
-                    if (changed || _hasCompensations) BakeStatic(incoming, current);
-                    else ClearSettleWatchers();
-                }
-                else if (changed || _hasCompensations)
-                {
-                    UpdateSettleWatchers();
-                }
-                else
-                {
-                    ClearSettleWatchers();
-                }
+                if (_explicitWeights.TryGetValue(source, out var request)) return request.Weight;
+                if (_liveWeights.TryGetValue(source, out var cached)) return cached;
+                return proxy.GetBlendShapeWeight(source);
             }
 
+            var current = BlendShapeFixPlan.Resolve(incoming, Lookup, _components,
+                passive ? null : new HashSet<int>(_explicitWeights.Keys));
+            _refreshQueued = false;
+            _lastClampWeights = PlayerSettings.legacyClampBlendShapeWeights;
+            if (resetNeeded || (_settle == SettleState.Requested && CanSettle))
+                Rebase(incoming, passive ? current : BlendShapeFixPlan.Empty, passive);
+            if (!ReferenceEquals(current, _bakedPlan)) UpdateChannels(current, proxy);
+            WatchSettle();
             return Task.FromResult<IRenderFilterNode>(this);
         }
 
-        private void ResetForExplicitOnly(Mesh source)
+        private void ReadExplicitRequests(Mesh mesh)
         {
-            ClearSettleWatchers();
-            if (_bakedMesh) Object.DestroyImmediate(_bakedMesh);
-            if (!ReferenceEquals(source, _sourceMesh)) _scratch.Clear();
+            _explicitWeights.Clear();
+            if (!mesh) return;
+            foreach (var component in _components)
+            {
+                if (!component || !component.TryGetPreviewRequest(out var req) || !req.IsPreviewEnable ||
+                    string.IsNullOrEmpty(req.Target?.m_TargetShapeName)) continue;
+                int target = mesh.GetBlendShapeIndex(req.Target.m_TargetShapeName);
+                if (target >= 0) _explicitWeights[target] = (component, req.Weight);
+            }
+        }
+
+        private void Rebase(Mesh source, BlendShapeFixPlan baselinePlan, bool passive)
+        {
+            var mesh = passive ? MeshBlendShapeProcessor.BakeCorrectedShapes(source, baselinePlan) : null;
+            if (_workingMesh) Object.DestroyImmediate(_workingMesh);
+            if (_staticBakedMesh) Object.DestroyImmediate(_staticBakedMesh);
             _sourceMesh = source;
-            _bakedMesh = null;
-            _bakedPlan = new BlendShapeFixPlan();
-            _bakedTerms = new Dictionary<(int Target, int Source, float Width), BlendShapeFixPlan.Coefficients>();
-            _bakedPassive = false;
-            _hasCompensations = false;
-            _hasPendingDiffs = false;
-            _compensateFrameCount = 0;
+            _staticBakedMesh = mesh;
+            _workingMesh = null;
+            _bakedPlan = baselinePlan;
+            _bakedTerms = baselinePlan.CompensateTerms();
+            _bakedPassive = passive;
+            if (_scaleBases.Count + _appended.Count > 0) WhatChanged |= RenderAspects.Shapes;
+            _curves.Clear();
+            _scaleBases.Clear();
             _appended.Clear();
-            _zeroedCompensateIndices.Clear();
-            for (int i = 0; i < _components.Count; i++)
-                _bakedSmoothWidths[i] = _components[i] ? _components[i].m_SmoothWidth : 0f;
-            _initialized = true;
             WhatChanged |= RenderAspects.Mesh;
         }
 
-        private void BakeStatic(Mesh source, BlendShapeFixPlan plan)
+        private void CompactWorkingMesh()
         {
-            var mesh = MeshBlendShapeProcessor.BakeCorrectedShapes(source, plan);
-            ClearSettleWatchers();
-            if (_bakedMesh) Object.DestroyImmediate(_bakedMesh);
-            if (!ReferenceEquals(source, _sourceMesh)) _scratch.Clear();
-            _sourceMesh = source;
-            _bakedMesh = mesh;
-            _bakedPlan = plan;
-            _bakedTerms = plan.CompensateTerms();
-            _bakedPassive = true;
-            _hasCompensations = false;
-            _hasPendingDiffs = false;
-            _compensateFrameCount = 0;
+            if (_workingMesh) Object.DestroyImmediate(_workingMesh);
+            _workingMesh = null;
             _appended.Clear();
-            _zeroedCompensateIndices.Clear();
-            for (int i = 0; i < _components.Count; i++)
-                _bakedSmoothWidths[i] = _components[i] ? _components[i].m_SmoothWidth : 0f;
-            _initialized = true;
-            WhatChanged |= RenderAspects.Mesh;
+            _scaleBases.Clear();
+            WhatChanged |= RenderAspects.Mesh | RenderAspects.Shapes;
         }
 
-        private bool UpdateCompensations(BlendShapeFixPlan current, SkinnedMeshRenderer proxy)
+        private readonly struct Diff
         {
-            var baked = _bakedTerms;
+            internal readonly int Target;
+            internal readonly BlendShapeFixPlan.Coefficients Current;
+            internal readonly Vector2 Baseline;
+            internal Diff(int target, BlendShapeFixPlan.Coefficients current, Vector2 baseline)
+            {
+                Target = target;
+                Current = current;
+                Baseline = baseline;
+            }
+        }
+
+        private Dictionary<(int Source, float Width), List<Diff>> ComputeDiffs(BlendShapeFixPlan current)
+        {
+            var result = new Dictionary<(int Source, float Width), List<Diff>>();
             var now = current.CompensateTerms();
-            bool changed = false;
-            foreach (var group in _appended.Values) group.Diffs.Clear();
-            foreach (var grouping in now.Keys.Union(baked.Keys).GroupBy(k => (k.Source, k.Width)))
+            foreach (var group in now.Keys.Union(_bakedTerms.Keys).GroupBy(k => (k.Source, k.Width)))
             {
-                var key = grouping.Key;
-                _appended.TryGetValue(key, out var group);
-                _bakedPlan.Weights.TryGetValue(key.Source, out float bakedWeight);
-                float weight = proxy.GetBlendShapeWeight(key.Source);
-
-                bool needsSplit = false;
-                bool needsPos = false;
-                bool needsNeg = false;
-                foreach (var term in grouping)
+                current.Weights.TryGetValue(group.Key.Source, out float weight);
+                _bakedPlan.Weights.TryGetValue(group.Key.Source, out float bakedWeight);
+                var diffs = new List<Diff>();
+                bool needed = _appended.ContainsKey(group.Key);
+                foreach (var key in group)
                 {
-                    baked.TryGetValue(term, out var before);
-                    now.TryGetValue(term, out var after);
-                    if (before.Constant.x != before.Constant.y || before.Inverse.x != before.Inverse.y ||
-                        after.Constant.x != after.Constant.y || after.Inverse.x != after.Inverse.y)
-                        needsSplit = true;
-
+                    now.TryGetValue(key, out var after);
+                    _bakedTerms.TryGetValue(key, out var before);
                     var baseline = before.Evaluate(bakedWeight);
-                    var currentVal = after.Evaluate(weight);
-                    if (before.Constant.Equals(after.Constant) && before.Inverse.Equals(after.Inverse) &&
-                        currentVal.Equals(baseline)) continue;
-
-                    changed = true;
-                    if (Mathf.Approximately(proxy.GetBlendShapeWeight(term.Target), 0f) &&
-                        System.Array.IndexOf(_explicitTargets, term.Target) < 0) continue;
-
-                    var delta = currentVal - baseline;
-                    if (delta.x > 0f || delta.y > 0f) needsPos = true;
-                    if (delta.x < 0f || delta.y < 0f) needsNeg = true;
+                    needed |= !after.Inverse.Equals(before.Inverse) || !after.Constant.Equals(before.Constant)
+                        || !after.Evaluate(weight).Equals(baseline);
+                    diffs.Add(new Diff(key.Target, after, baseline));
                 }
-
-                if ((needsPos || needsNeg) && !_settleRequested)
-                {
-                    if (group == null)
-                    {
-                        group = new ActiveCompensateGroup { IsSplit = needsSplit };
-                        _appended.Add(key, group);
-                    }
-                    else if (!group.IsSplit && needsSplit)
-                    {
-                        if (group.PosIndex >= 0) _zeroedCompensateIndices.Add(group.PosIndex);
-                        if (group.NegIndex >= 0) _zeroedCompensateIndices.Add(group.NegIndex);
-                        group.PosIndex = -1;
-                        group.NegIndex = -1;
-                        group.IsSplit = true;
-                    }
-
-                    int framesPerSide = group.IsSplit ? 2 : 1;
-                    if (needsPos && group.PosIndex < 0)
-                    {
-                        EnsureWorkingMesh();
-                        int first = PreviewMeshBuilder.AppendCompensateShape(
-                            _sourceMesh, _bakedMesh, key.Source, key.Width, positive: true, group.IsSplit, _scratch);
-                        if (first >= 0)
-                        {
-                            group.PosIndex = first;
-                            _hasCompensations = true;
-                            _compensateFrameCount += framesPerSide;
-                            WhatChanged |= RenderAspects.Mesh;
-                        }
-                    }
-
-                    if (needsNeg && group.NegIndex < 0)
-                    {
-                        EnsureWorkingMesh();
-                        int first = PreviewMeshBuilder.AppendCompensateShape(
-                            _sourceMesh, _bakedMesh, key.Source, key.Width, positive: false, group.IsSplit, _scratch);
-                        if (first >= 0)
-                        {
-                            group.NegIndex = first;
-                            _hasCompensations = true;
-                            _compensateFrameCount += framesPerSide;
-                            WhatChanged |= RenderAspects.Mesh;
-                        }
-                    }
-                }
-
-                if (group == null || (group.PosIndex < 0 && group.NegIndex < 0)) continue;
-                WhatChanged |= RenderAspects.Shapes;
-                foreach (var term in grouping)
-                {
-                    baked.TryGetValue(term, out var before);
-                    now.TryGetValue(term, out var after);
-                    group.Diffs.Add((term.Target, after, before.Evaluate(bakedWeight)));
-                }
+                if (needed) result.Add(group.Key, diffs);
             }
-            return changed;
+            return result;
         }
 
-        private void EnsureWorkingMesh()
+        private FrameCurve Curve(int index)
         {
-            if (_bakedMesh) return;
-            _bakedMesh = Object.Instantiate(_sourceMesh);
-            _bakedMesh.name = _sourceMesh.name + "_Preview";
+            if (!_curves.TryGetValue(index, out var curve))
+                _curves[index] = curve = new FrameCurve(_sourceMesh, index);
+            return curve;
+        }
+
+        private int Append(int source, float width, CompensateSide side, bool positive, int frame = -1)
+        {
+            if (!_workingMesh)
+            {
+                var baseMesh = _staticBakedMesh ? _staticBakedMesh : _sourceMesh;
+                _workingMesh = Object.Instantiate(baseMesh);
+                _workingMesh.name = _sourceMesh.name + "_Preview";
+            }
             WhatChanged |= RenderAspects.Mesh;
+            return PreviewMeshBuilder.AppendCompensate(_sourceMesh, _workingMesh, source, width, side, positive, _scratch, frame);
         }
 
-        private bool HasAnyExplicitTarget()
-        {
-            for (int i = 0; i < _explicitTargets.Length; i++)
-                if (_explicitTargets[i] >= 0) return true;
-            return false;
-        }
+        private const int MinRetiredSlotCompactThreshold = 32;
 
-        private bool IsInspectingTargetOrComponents()
+        private void UpdateChannels(BlendShapeFixPlan current, SkinnedMeshRenderer proxy)
         {
-            if (_originalRenderer && Selection.Contains(_originalRenderer.gameObject)) return true;
-            for (int i = 0; i < _components.Count; i++)
-                if (_components[i] && Selection.Contains(_components[i].gameObject)) return true;
-            return false;
-        }
+            float CurrentTargetWeight(int target) =>
+                _explicitWeights.TryGetValue(target, out var req) ? req.Weight :
+                _liveWeights.TryGetValue(target, out var cached) ? cached :
+                proxy.GetBlendShapeWeight(target);
 
-        private void UpdateSettleWatchers()
-        {
-            if (!_watchingSelection)
+            var groups = ComputeDiffs(current);
+            int retiredSlots = 0, activeSlots = 0;
+            List<(int Source, float Width)> pruneChannels = null;
+            foreach (var (key, channel) in _appended)
             {
+                if (!groups.ContainsKey(key))
+                {
+                    if (channel.Diffs.Count > 0)
+                    {
+                        channel.Diffs.Clear();
+                        WhatChanged |= RenderAspects.Shapes;
+                    }
+                    int total = channel.TotalSlots;
+                    if (total == 0) (pruneChannels ??= new()).Add(key);
+                    else retiredSlots += total;
+                }
+                else
+                {
+                    int retired = channel.RetiredSlots;
+                    retiredSlots += retired;
+                    activeSlots += channel.TotalSlots - retired;
+                }
+            }
+            if (pruneChannels != null)
+                foreach (var key in pruneChannels) _appended.Remove(key);
+            List<int> pruneScales = null;
+            foreach (var (index, basis) in _scaleBases)
+            {
+                current.Targets.TryGetValue(index, out var now);
+                _bakedPlan.Targets.TryGetValue(index, out var before);
+                float delta = (now?.Scale ?? 1f) - (before?.Scale ?? 1f);
+                int total = basis.TotalSlots;
+                if (delta == 0f)
+                {
+                    if (total == 0) (pruneScales ??= new()).Add(index);
+                    else retiredSlots += total;
+                }
+                else activeSlots += total;
+            }
+            if (pruneScales != null)
+                foreach (var index in pruneScales) _scaleBases.Remove(index);
+            if (retiredSlots >= Mathf.Max(MinRetiredSlotCompactThreshold, activeSlots * 2))
+            {
+                CompactWorkingMesh();
+                groups = ComputeDiffs(current);
+            }
+            foreach (var (key, diffs) in groups)
+            {
+                if (!_appended.TryGetValue(key, out var channel))
+                    _appended[key] = channel = new CompensateChannel();
+                channel.Diffs = diffs;
+                current.Weights.TryGetValue(key.Source, out float weight);
+                bool split = false;
+                var currentSum = Vector2.zero;
+                foreach (var diff in diffs)
+                {
+                    var curve = Curve(diff.Target);
+                    var sides = diff.Current.Evaluate(weight) - diff.Baseline;
+                    split |= sides.x != sides.y || diff.Current.Inverse.x != diff.Current.Inverse.y;
+                    float ratio = curve.EvaluateCorrectionRatio(CurrentTargetWeight(diff.Target), _lastClampWeights);
+                    currentSum += sides * (100f * ratio);
+                }
+                channel.Ensure(split, currentSum, _lastClampWeights, (side, pos) => Append(key.Source, key.Width, side, pos));
+                WhatChanged |= RenderAspects.Shapes;
+            }
+            foreach (int index in current.Targets.Keys.Union(_bakedPlan.Targets.Keys).Union(_scaleBases.Keys).ToArray())
+            {
+                current.Targets.TryGetValue(index, out var now);
+                _bakedPlan.Targets.TryGetValue(index, out var before);
+                float delta = (now?.Scale ?? 1f) - (before?.Scale ?? 1f);
+                if (!_scaleBases.TryGetValue(index, out var basis))
+                {
+                    if (delta == 0 || _sourceMesh.GetBlendShapeFrameCount(index) == 0) continue;
+                    _scaleBases[index] = basis = new ScaleBasis(Curve(index));
+                }
+                basis.Ensure(delta, CurrentTargetWeight(index), _lastClampWeights,
+                    (frame, pos) => Append(index, 0f, CompensateSide.Both, pos, frame));
+                WhatChanged |= RenderAspects.Shapes;
+            }
+        }
+
+        private sealed class CompensateChannel
+        {
+            private SignedSlotList _left = new(), _right, _retired;
+            internal List<Diff> Diffs = new();
+            internal int RetiredSlots => _retired?.SlotCount ?? 0;
+            internal int TotalSlots => _left.SlotCount + (_right?.SlotCount ?? 0) + RetiredSlots;
+
+            internal void Ensure(bool split, Vector2 currentSum, bool clamp, System.Func<CompensateSide, bool, int> append)
+            {
+                if (split && _right == null)
+                {
+                    _retired = _left;
+                    _left = new();
+                    _right = new();
+                }
+                if (_right == null)
+                {
+                    _left.Ensure(currentSum.x, clamp, pos => append(CompensateSide.Both, pos));
+                }
+                else
+                {
+                    _left.Ensure(currentSum.x, clamp, pos => append(CompensateSide.Left, pos));
+                    _right.Ensure(currentSum.y, clamp, pos => append(CompensateSide.Right, pos));
+                }
+            }
+
+            internal bool Apply(SkinnedMeshRenderer smr, Vector2 sum, bool clamp)
+            {
+                _retired?.Apply(smr, 0f, clamp);
+                bool overflow = _left.Apply(smr, sum.x, clamp);
+                if (_right != null) overflow |= _right.Apply(smr, sum.y, clamp);
+                return overflow;
+            }
+        }
+
+        private sealed class ScaleBasis
+        {
+            private readonly FrameCurve _curve;
+            private readonly SignedSlotList[] _frames;
+            private float _delta;
+            internal int TotalSlots
+            {
+                get
+                {
+                    int sum = 0;
+                    for (int i = 0; i < _frames.Length; i++) sum += _frames[i].SlotCount;
+                    return sum;
+                }
+            }
+            internal ScaleBasis(FrameCurve curve)
+            {
+                _curve = curve;
+                _frames = new SignedSlotList[curve.Count];
+                for (int i = 0; i < _frames.Length; i++) _frames[i] = new SignedSlotList();
+            }
+            internal void Ensure(float delta, float currentWeight, bool clamp, System.Func<int, bool, int> append)
+            {
+                _delta = delta;
+                var (upper, hi, lo) = _curve.Evaluate(currentWeight, clamp);
+                for (int i = 0; i < _frames.Length; i++)
+                {
+                    float currentValue = 100f * delta * (i == upper ? hi : i == upper - 1 ? lo : 0f);
+                    _frames[i].Ensure(currentValue, clamp, pos => append(i, pos));
+                }
+            }
+            internal bool Apply(SkinnedMeshRenderer smr, float weight, bool clamp)
+            {
+                var (upper, hi, lo) = _curve.Evaluate(weight, clamp);
+                bool overflow = false;
+                for (int i = 0; i < _frames.Length; i++)
+                {
+                    float value = 100f * _delta * (i == upper ? hi : i == upper - 1 ? lo : 0f);
+                    overflow |= _frames[i].Apply(smr, value, clamp);
+                }
+                return overflow;
+            }
+        }
+
+        private bool IsInspectingTargetOrComponents() =>
+            (_originalRenderer && (Selection.Contains(_originalRenderer) || Selection.Contains(_originalRenderer.gameObject))) ||
+            _components.Any(c => c && (Selection.Contains(c) || Selection.Contains(c.gameObject)));
+
+        private void SetState(SettleState state)
+        {
+            if (_settle == state) return;
+            Selection.selectionChanged -= OnSelectionChanged;
+            EditorApplication.update -= CheckTimer;
+            _settle = state;
+            if (state == SettleState.Inspecting || state == SettleState.Waiting)
                 Selection.selectionChanged += OnSelectionChanged;
-                _watchingSelection = true;
-            }
-
-            bool hasExplicit = HasAnyExplicitTarget();
-            bool inspecting = IsInspectingTargetOrComponents();
-
-            if (!hasExplicit && !inspecting)
-            {
-                ArmTimer(ExternalSettleDelaySeconds);
-            }
-            else if (!hasExplicit && _compensateFrameCount >= MaxCompensateFrames)
-            {
-                ArmTimer(CapSettleDelaySeconds);
-            }
-            else
-            {
-                DisarmTimer();
-            }
+            if (state == SettleState.Waiting) EditorApplication.update += CheckTimer;
         }
 
-        private void ArmTimer(double delaySeconds)
+        private void WatchSettle()
         {
-            _settleDeadline = EditorApplication.timeSinceStartup + delaySeconds;
-            if (!_watchingTimer)
-            {
-                EditorApplication.update += CheckSettleTimer;
-                _watchingTimer = true;
-            }
-        }
-
-        private void DisarmTimer()
-        {
-            if (!_watchingTimer) return;
-            EditorApplication.update -= CheckSettleTimer;
-            _watchingTimer = false;
-        }
-
-        private void ClearSettleWatchers()
-        {
-            DisarmTimer();
-            if (_watchingSelection)
-            {
-                Selection.selectionChanged -= OnSelectionChanged;
-                _watchingSelection = false;
-            }
-            _settleRequested = false;
+            _settleDeadline = EditorApplication.timeSinceStartup + ExternalSettleDelaySeconds;
+            SetState(!_bakedPassive || _scaleBases.Count + _appended.Count == 0 ? SettleState.Idle :
+                CanSettle ? SettleState.Waiting : SettleState.Inspecting);
         }
 
         private void OnSelectionChanged()
         {
-            if ((!_hasPendingDiffs && !_hasCompensations) || HasAnyExplicitTarget() || IsInspectingTargetOrComponents())
-                return;
-
-            if (GUIUtility.hotControl == 0) RequestSettleNow();
-            else ArmTimer(0d);
+            WatchSettle();
+            if (CanSettle && GUIUtility.hotControl == 0) RequestSettle();
         }
 
-        private void CheckSettleTimer()
+        private void CheckTimer()
         {
-            if (EditorApplication.timeSinceStartup < _settleDeadline || GUIUtility.hotControl != 0) return;
-            if (HasAnyExplicitTarget())
-            {
-                DisarmTimer();
-                return;
-            }
-            RequestSettleNow();
+            if (EditorApplication.timeSinceStartup >= _settleDeadline && GUIUtility.hotControl == 0 && CanSettle)
+                RequestSettle();
         }
 
-        private void RequestSettleNow()
+        private void RequestSettle()
         {
-            ClearSettleWatchers();
-            _settleRequested = true;
+            SetState(SettleState.Requested);
+            QueueRefresh();
+        }
+
+        private void QueueRefresh()
+        {
+            if (_refreshQueued) return;
+            _refreshQueued = true;
             _settleVersion.Value++;
         }
 
@@ -435,64 +470,63 @@ namespace Triturbo.FaceBlendShapeFix
         {
             if (!_firstFrameAfterRefresh) WhatChanged = 0;
             _firstFrameAfterRefresh = false;
-            if (!(proxy is SkinnedMeshRenderer smr)) return;
-            for (int i = 0; i < _explicitTargets.Length; i++)
-                if (_explicitTargets[i] >= 0 && _components[i] && _components[i].TryGetPreviewRequest(out var req))
-                    smr.SetBlendShapeWeight(_explicitTargets[i], req.Weight);
-            if (_bakedMesh) smr.sharedMesh = _bakedMesh;
-            if (!_hasCompensations) return;
-            for (int i = 0; i < _zeroedCompensateIndices.Count; i++)
-                smr.SetBlendShapeWeight(_zeroedCompensateIndices[i], 0f);
-            foreach (var pair in _appended)
+            if (!(proxy is SkinnedMeshRenderer smr) || _bakedPlan == null) return;
+            var activeMesh = _workingMesh ? _workingMesh : _staticBakedMesh;
+            if (activeMesh) smr.sharedMesh = activeMesh;
+            foreach (var (target, winner) in _explicitWeights)
             {
-                var group = pair.Value;
-                if (group.PosIndex < 0 && group.NegIndex < 0) continue;
-                float weight = smr.GetBlendShapeWeight(pair.Key.Source);
+                var component = winner.Component;
+                if (component && component.TryGetPreviewRequest(out var request) && request.IsPreviewEnable &&
+                    request.Target?.m_TargetShapeName == _sourceMesh.GetBlendShapeName(target))
+                    smr.SetBlendShapeWeight(target, request.Weight);
+            }
+
+            foreach (var (source, baseline) in _bakedPlan.Weights)
+            {
+                float live = smr.GetBlendShapeWeight(source);
+                float previous = _liveWeights.TryGetValue(source, out var cached) ? cached : baseline;
+                _liveWeights[source] = live;
+                if (live.Equals(previous)) continue;
+                foreach (var (key, coefficients) in _bakedTerms)
+                    if (key.Source == source && !coefficients.Inverse.Equals(Vector2.zero) &&
+                        (!_appended.TryGetValue((source, key.Width), out var channel) || channel.Diffs.Count == 0))
+                    {
+                        QueueRefresh();
+                        break;
+                    }
+            }
+            bool clamp = PlayerSettings.legacyClampBlendShapeWeights;
+            if (clamp != _lastClampWeights) QueueRefresh();
+            foreach (var (target, basis) in _scaleBases)
+                if (basis.Apply(smr, smr.GetBlendShapeWeight(target), clamp)) QueueRefresh();
+            foreach (var (key, channel) in _appended)
+            {
+                float weight = smr.GetBlendShapeWeight(key.Source);
                 var sum = Vector2.zero;
-                var diffs = group.Diffs;
-                for (int i = 0; i < diffs.Count; i++)
+                foreach (var diff in channel.Diffs)
                 {
-                    var diff = diffs[i];
-                    float targetWeight = smr.GetBlendShapeWeight(diff.Target);
-                    if (!Mathf.Approximately(targetWeight, 0f))
-                        sum += (diff.Current.Evaluate(weight) - diff.Baked) * targetWeight;
+                    float ratio = _curves[diff.Target].EvaluateCorrectionRatio(smr.GetBlendShapeWeight(diff.Target), clamp);
+                    sum += (diff.Current.Evaluate(weight) - diff.Baseline) * (100f * ratio);
                 }
-                if (!group.IsSplit)
-                {
-                    if (group.NegIndex >= 0) smr.SetBlendShapeWeight(group.NegIndex, Mathf.Max(-sum.x, 0f));
-                    if (group.PosIndex >= 0) smr.SetBlendShapeWeight(group.PosIndex, Mathf.Max(sum.x, 0f));
-                }
-                else
-                {
-                    if (group.NegIndex >= 0)
-                    {
-                        smr.SetBlendShapeWeight(group.NegIndex, Mathf.Max(-sum.x, 0f));
-                        smr.SetBlendShapeWeight(group.NegIndex + 1, Mathf.Max(-sum.y, 0f));
-                    }
-                    if (group.PosIndex >= 0)
-                    {
-                        smr.SetBlendShapeWeight(group.PosIndex, Mathf.Max(sum.x, 0f));
-                        smr.SetBlendShapeWeight(group.PosIndex + 1, Mathf.Max(sum.y, 0f));
-                    }
-                }
+                if (channel.Apply(smr, sum, clamp)) QueueRefresh();
             }
         }
 
         public void Dispose()
         {
-            ClearSettleWatchers();
+            SetState(SettleState.Idle);
             _scratch.Clear();
-            if (_bakedMesh) Object.DestroyImmediate(_bakedMesh);
-            _bakedMesh = _sourceMesh = null;
-            _originalRenderer = null;
+            if (_workingMesh) Object.DestroyImmediate(_workingMesh);
+            if (_staticBakedMesh) Object.DestroyImmediate(_staticBakedMesh);
+            _sourceMesh = _staticBakedMesh = _workingMesh = null;
             _bakedPlan = null;
             _bakedTerms = null;
-            _bakedPassive = false;
+            _originalRenderer = null;
             _appended.Clear();
-            _zeroedCompensateIndices.Clear();
-            _hasCompensations = _hasPendingDiffs = false;
-            _compensateFrameCount = 0;
-            _initialized = false;
+            _scaleBases.Clear();
+            _curves.Clear();
+            _liveWeights.Clear();
+            _explicitWeights.Clear();
         }
     }
 }

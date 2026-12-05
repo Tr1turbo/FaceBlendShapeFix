@@ -24,6 +24,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             public string BlendShapeName;
             public int ShapeIndex;
             public float CaptureMaxWeight;
+            public float AuthoredMinWeight, AuthoredMaxWeight;
             public Texture ShapeTexture;
             public Texture HeatmapTexture;
             public bool HasDeformation;
@@ -293,40 +294,15 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             {
                 AttachBakerToSource();
 
-                // Lazily scan deformed vertices at max weight once if heatmap is requested in popup.
-                if (showHeatmap && entry.AffectedVertexIndices == null)
-                {
-                    _bakerRenderer.SetBlendShapeWeight(entry.ShapeIndex, entry.CaptureMaxWeight);
-                    _shapeBakedMesh.Clear();
-                    _bakerRenderer.BakeMesh(_shapeBakedMesh, true);
-                    ScanDeformedVertices(_shapeBakedMesh, out entry.AffectedVertexIndices, out _, out entry.MaxDisplacement);
-                    entry.AffectedVertexCount = entry.AffectedVertexIndices.Length;
-                    entry.HasDeformation = entry.AffectedVertexCount > 0;
-                }
-
-                _bakerRenderer.SetBlendShapeWeight(entry.ShapeIndex, weight);
-                _shapeBakedMesh.Clear();
-                _bakerRenderer.BakeMesh(_shapeBakedMesh, true);
-                _bakerRenderer.SetBlendShapeWeight(entry.ShapeIndex, 0f);
+                if (showHeatmap) EnsureScanned(entry);
+                BakePose(entry.ShapeIndex, weight);
             }
             finally
             {
                 DetachBaker();
             }
 
-            Vector3 baseForward = entry.BaseForward.sqrMagnitude > 1e-6f ? entry.BaseForward.normalized : _faceForward;
-            Vector3 baseUp = entry.BaseUp.sqrMagnitude > 1e-6f ? entry.BaseUp.normalized : _faceUp;
-            Vector3 baseRight = Vector3.Cross(baseUp, baseForward).normalized;
-            if (baseRight.sqrMagnitude < 1e-6f) baseRight = Vector3.right;
-            baseUp = Vector3.Cross(baseForward, baseRight).normalized;
-
-            Quaternion orbitRot = Quaternion.AngleAxis(yawDegrees, baseUp) * Quaternion.AngleAxis(-pitchDegrees, baseRight);
-            Vector3 camDirFromCenter = orbitRot * baseForward;
-            Vector3 camUp = orbitRot * baseUp;
-            float distance = Mathf.Max(0.02f, entry.BaseCameraDistance / Mathf.Clamp(zoomScale, 0.35f, 3.0f));
-            Vector3 camPos = entry.FocusCenter + camDirFromCenter * distance;
-            Quaternion camRot = Quaternion.LookRotation(-camDirFromCenter, camUp);
-
+            var (camPos, camRot) = ComputeCameraPose(entry, yawDegrees, pitchDegrees, zoomScale);
             Mesh heatmapMesh = null;
             if (showHeatmap && entry.HasDeformation && !Mathf.Approximately(weight, 0f))
             {
@@ -847,6 +823,66 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             }
         }
 
+        private (Vector3 Position, Quaternion Rotation) ComputeCameraPose(ThumbnailEntry entry,
+            float yawDegrees = 0f, float pitchDegrees = 0f, float zoomScale = 1f)
+        {
+            Vector3 baseForward = entry.BaseForward.sqrMagnitude > 1e-6f ? entry.BaseForward.normalized : _faceForward;
+            Vector3 baseUp = entry.BaseUp.sqrMagnitude > 1e-6f ? entry.BaseUp.normalized : _faceUp;
+            Vector3 baseRight = Vector3.Cross(baseUp, baseForward).normalized;
+            if (baseRight.sqrMagnitude < 1e-6f) baseRight = Vector3.right;
+            baseUp = Vector3.Cross(baseForward, baseRight).normalized;
+
+            Quaternion orbitRot = Quaternion.AngleAxis(yawDegrees, baseUp) * Quaternion.AngleAxis(-pitchDegrees, baseRight);
+            Vector3 camDirFromCenter = orbitRot * baseForward;
+            Vector3 camUp = orbitRot * baseUp;
+            float distance = Mathf.Max(0.02f, entry.BaseCameraDistance / Mathf.Clamp(zoomScale, 0.35f, 3.0f));
+            Vector3 camPos = entry.FocusCenter + camDirFromCenter * distance;
+            Quaternion camRot = Quaternion.LookRotation(-camDirFromCenter, camUp);
+
+            return (camPos, camRot);
+        }
+
+        private void BakePose(int shape, float weight)
+        {
+            float previous = _bakerRenderer.GetBlendShapeWeight(shape);
+            try
+            {
+                _bakerRenderer.SetBlendShapeWeight(shape, weight);
+                _shapeBakedMesh.Clear();
+                _bakerRenderer.BakeMesh(_shapeBakedMesh, true);
+            }
+            finally
+            {
+                _bakerRenderer.SetBlendShapeWeight(shape, previous);
+            }
+        }
+
+        private List<Vector3> EnsureScanned(ThumbnailEntry entry)
+        {
+            if (entry.AffectedVertexIndices != null) return null;
+            var union = new HashSet<int>();
+            var points = new List<Vector3>();
+            float maximum = 0f;
+            int count = _sourceMesh.GetBlendShapeFrameCount(entry.ShapeIndex);
+            for (int i = 0; i < count; i++)
+                Scan(_sourceMesh.GetBlendShapeFrameWeight(entry.ShapeIndex, i));
+            if (count == 0 || entry.AuthoredMaxWeight != entry.CaptureMaxWeight) Scan(entry.CaptureMaxWeight);
+            entry.AffectedVertexIndices = new List<int>(union).ToArray();
+            entry.AffectedVertexCount = union.Count;
+            entry.HasDeformation = union.Count > 0;
+            entry.MaxDisplacement = maximum;
+            return points;
+
+            void Scan(float weight)
+            {
+                BakePose(entry.ShapeIndex, weight);
+                ScanDeformedVertices(_shapeBakedMesh, out var indices, out var positions, out float displacement);
+                union.UnionWith(indices);
+                points.AddRange(positions);
+                maximum = Mathf.Max(maximum, displacement);
+            }
+        }
+
         private ThumbnailEntry CaptureBlendShape(string shapeName, bool captureHeatmapNow)
         {
             int shapeIndex = _sourceMesh.GetBlendShapeIndex(shapeName);
@@ -866,71 +902,32 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 }
             }
 
-            _bakerRenderer.SetBlendShapeWeight(shapeIndex, captureWeight);
-            _shapeBakedMesh.Clear();
-            _bakerRenderer.BakeMesh(_shapeBakedMesh, true);
-            _bakerRenderer.SetBlendShapeWeight(shapeIndex, 0f);
-
-            bool needVertexScan = _framingMode == ThumbnailFramingMode.ZoomToBounds || captureHeatmapNow;
-            bool hasDeformation = true;
-            int affectedCount = 0;
-            float maxDisplacement = 0f;
-            int[] affectedVertexIndices = null;
-            List<Vector3> affectedPoints = null;
-
-            if (needVertexScan)
-            {
-                ScanDeformedVertices(_shapeBakedMesh, out affectedVertexIndices, out affectedPoints, out maxDisplacement);
-                affectedCount = affectedVertexIndices.Length;
-                hasDeformation = affectedCount > 0;
-            }
-
-            Vector3 focusCenter;
-            float camDistance;
-            Vector3 camForward;
-            Vector3 camUp;
-            float camFov;
-
-            if (_framingMode == ThumbnailFramingMode.ZoomToBounds && hasDeformation && affectedPoints != null)
-            {
-                ComputeCameraFramingForPoints(
-                    affectedPoints,
-                    1.06f,
-                    0.015f,
-                    out focusCenter,
-                    out camDistance,
-                    out camForward,
-                    out camUp);
-                camFov = DefaultFieldOfView;
-            }
-            else
-            {
-                focusCenter = _sharedFocusCenter;
-                camDistance = _sharedCameraDistance;
-                camForward = _sharedCameraForward;
-                camUp = _sharedCameraUp;
-                camFov = _sharedCameraFov;
-            }
-
-            Vector3 camPos = focusCenter + camForward * camDistance;
-            Quaternion camRot = Quaternion.LookRotation(-camForward, camUp);
-
             var entry = new ThumbnailEntry
             {
                 BlendShapeName = shapeName,
                 ShapeIndex = shapeIndex,
                 CaptureMaxWeight = captureWeight,
-                HasDeformation = hasDeformation,
-                AffectedVertexCount = affectedCount,
-                MaxDisplacement = maxDisplacement,
-                AffectedVertexIndices = affectedVertexIndices,
-                AffectedTriangles = null,
-                FocusCenter = focusCenter,
-                BaseCameraDistance = camDistance,
-                CameraFov = camFov,
-                BaseForward = camForward,
-                BaseUp = camUp
+                AuthoredMinWeight = frameCount == 0 ? 0f : _sourceMesh.GetBlendShapeFrameWeight(shapeIndex, 0),
+                AuthoredMaxWeight = frameCount == 0 ? 0f : _sourceMesh.GetBlendShapeFrameWeight(shapeIndex, frameCount - 1),
+                HasDeformation = true,
+                FocusCenter = _sharedFocusCenter,
+                BaseCameraDistance = _sharedCameraDistance,
+                BaseForward = _sharedCameraForward,
+                BaseUp = _sharedCameraUp,
+                CameraFov = _sharedCameraFov
             };
+            if (_framingMode == ThumbnailFramingMode.ZoomToBounds || captureHeatmapNow || frameCount > 1)
+            {
+                var points = EnsureScanned(entry);
+                if (_framingMode == ThumbnailFramingMode.ZoomToBounds && entry.HasDeformation)
+                {
+                    ComputeCameraFramingForPoints(points, 1.06f, 0.015f, out entry.FocusCenter,
+                        out entry.BaseCameraDistance, out entry.BaseForward, out entry.BaseUp);
+                    entry.CameraFov = DefaultFieldOfView;
+                }
+            }
+            else BakePose(shapeIndex, captureWeight);
+            var (camPos, camRot) = ComputeCameraPose(entry);
 
             try
             {
@@ -939,22 +936,22 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                     null,
                     camPos,
                     camRot,
-                    camFov,
+                    entry.CameraFov,
                     ThumbnailResolution,
                     _backgroundColor,
                     keepAsRenderTexture: false,
                     ref entry.ShapeTexture);
 
-                if (captureHeatmapNow && hasDeformation)
+                if (captureHeatmapNow && entry.HasDeformation)
                 {
-                    float referenceMax = Mathf.Max(maxDisplacement, HeatmapMinReferenceDisplacement);
+                    float referenceMax = Mathf.Max(entry.MaxDisplacement, HeatmapMinReferenceDisplacement);
                     Mesh heatmapMesh = BuildCompactHeatmapOverlayMesh(entry, _shapeBakedMesh, camPos, referenceMax);
                     RenderSinglePassInto(
                         _shapeBakedMesh,
                         heatmapMesh,
                         camPos,
                         camRot,
-                        camFov,
+                        entry.CameraFov,
                         ThumbnailResolution,
                         _backgroundColor,
                         keepAsRenderTexture: false,
@@ -1012,25 +1009,14 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
                 return;
             }
 
-            _bakerRenderer.SetBlendShapeWeight(entry.ShapeIndex, entry.CaptureMaxWeight);
-            _shapeBakedMesh.Clear();
-            _bakerRenderer.BakeMesh(_shapeBakedMesh, true);
-            _bakerRenderer.SetBlendShapeWeight(entry.ShapeIndex, 0f);
-
-            if (entry.AffectedVertexIndices == null)
-            {
-                ScanDeformedVertices(_shapeBakedMesh, out entry.AffectedVertexIndices, out _, out entry.MaxDisplacement);
-                entry.AffectedVertexCount = entry.AffectedVertexIndices.Length;
-                entry.HasDeformation = entry.AffectedVertexCount > 0;
-            }
-
+            EnsureScanned(entry);
+            BakePose(entry.ShapeIndex, entry.CaptureMaxWeight);
             if (!entry.HasDeformation)
             {
                 return;
             }
 
-            Vector3 camPos = entry.FocusCenter + entry.BaseForward * entry.BaseCameraDistance;
-            Quaternion camRot = Quaternion.LookRotation(-entry.BaseForward, entry.BaseUp);
+            var (camPos, camRot) = ComputeCameraPose(entry);
             float referenceMax = Mathf.Max(entry.MaxDisplacement, HeatmapMinReferenceDisplacement);
             Mesh heatmapMesh = BuildCompactHeatmapOverlayMesh(entry, _shapeBakedMesh, camPos, referenceMax);
 

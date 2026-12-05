@@ -61,78 +61,40 @@ namespace Triturbo.FaceBlendShapeFix
             }
         }
 
-        private sealed class Scratch
+        internal static Mesh BakeCorrectedShapes(Mesh source, BlendShapeFixPlan plan)
         {
-            public Deltas Frame;
-            public Vector3[] Positions;
-        }
-
-        public static Mesh BakeCorrectedShapes(FaceBlendShapeFixComponent component)
-        {
-            var renderer = component != null ? component.TargetRenderer : null;
-            return renderer == null ? null : BakeCorrectedShapes(renderer.sharedMesh, renderer, new[] { component });
-        }
-
-        public static Mesh BakeCorrectedShapes(Mesh sourceMesh, SkinnedMeshRenderer weightSource,
-            IReadOnlyList<FaceBlendShapeFixComponent> components,
-            IReadOnlyDictionary<FaceBlendShapeFixComponent, string> excludedTargetNames = null,
-            Dictionary<int, float> inverseSourceWeights = null)
-        {
-            return BakeCorrectedShapes(sourceMesh, BlendShapeFixPlan.Resolve(sourceMesh, weightSource, components,
-                excludedTargetNames, inverseSourceWeights: inverseSourceWeights));
-        }
-
-        internal static Mesh BakeCorrectedShapes(Mesh sourceMesh, BlendShapeFixPlan plan)
-        {
-            var scratch = new Scratch();
-            Mesh baked = null;
-            try
-            {
-                foreach (var stage in plan.Stages)
-                {
-                    var next = BakeComponent(baked != null ? baked : sourceMesh, stage, plan.Weights, scratch);
-                    if (next == null) continue;
-                    if (baked != null) Object.DestroyImmediate(baked);
-                    baked = next;
-                }
-                return baked;
-            }
-            catch
-            {
-                if (baked != null) Object.DestroyImmediate(baked);
-                throw;
-            }
-        }
-
-        private static Mesh BakeComponent(Mesh source, Dictionary<int, BlendShapeFixPlan.StageTarget> targets,
-            Dictionary<int, float> weights, Scratch scratch)
-        {
+            var targets = plan.Targets;
             if (targets.Count == 0) return null;
 
             int vertexCount = source.vertexCount;
             int shapeCount = source.blendShapeCount;
+            var frame = new Deltas(vertexCount);
 
             // 1. Collect unique active source shapes and split smoothWidths needed by this stage.
             var neededSources = new HashSet<int>();
             var neededWidths = new HashSet<float>();
-            var targetList = new List<(int Shape, BlendShapeFixPlan.StageTarget Target)>(targets.Count);
+            var targetList = new List<(int Shape, BlendShapeFixPlan.Target Target)>(targets.Count);
             foreach (var pair in targets)
             {
                 targetList.Add((pair.Key, pair.Value));
-                foreach (var (index, smoothWidth, sides, inverse) in pair.Value.Entries)
-                {
-                    float intensity = inverse ? -weights[index] : 100f;
-                    if (Mathf.Approximately(intensity, 0f)) continue;
-                    neededSources.Add(index);
-                    if (sides.x != sides.y) neededWidths.Add(smoothWidth);
-                }
+            }
+            var evaluated = new Dictionary<int, List<(int Source, float Width, Vector2 Sides)>>();
+            foreach (var (key, coefficients) in plan.CompensateTerms())
+            {
+                plan.Weights.TryGetValue(key.Source, out var weight);
+                var sides = coefficients.Evaluate(weight);
+                if (sides.Equals(Vector2.zero)) continue;
+                if (!evaluated.TryGetValue(key.Target, out var entries))
+                    evaluated[key.Target] = entries = new();
+                entries.Add((key.Source, key.Width, sides));
+                neededSources.Add(key.Source);
+                if (sides.x != sides.y) neededWidths.Add(key.Width);
             }
 
             // 2. Read each unique active source shape ONCE and compact to non-zero vertices.
             var sourceCache = new Dictionary<int, SparseSourceShape>(neededSources.Count);
             if (neededSources.Count > 0)
             {
-                var frame = scratch.Frame ??= new Deltas(vertexCount);
                 foreach (int srcIndex in neededSources)
                 {
                     int last = source.GetBlendShapeFrameCount(srcIndex) - 1;
@@ -146,8 +108,7 @@ namespace Triturbo.FaceBlendShapeFix
             var maskCache = new Dictionary<float, SideMask>(neededWidths.Count);
             if (neededWidths.Count > 0)
             {
-                scratch.Positions ??= source.vertices;
-                var positions = scratch.Positions;
+                var positions = source.vertices;
                 foreach (float width in neededWidths)
                 {
                     var mask = new SideMask(vertexCount);
@@ -166,13 +127,13 @@ namespace Triturbo.FaceBlendShapeFix
             var hasAnyModify = false;
             if (targetList.Count == 1)
             {
-                corrections[0] = AccumulateTarget(targetList[0].Target, weights, sourceCache, maskCache, vertexCount);
+                corrections[0] = AccumulateTarget(targetList[0].Shape, evaluated, sourceCache, maskCache, vertexCount);
             }
             else if (targetList.Count > 1)
             {
                 Parallel.For(0, targetList.Count, t =>
                 {
-                    corrections[t] = AccumulateTarget(targetList[t].Target, weights, sourceCache, maskCache, vertexCount);
+                    corrections[t] = AccumulateTarget(targetList[t].Shape, evaluated, sourceCache, maskCache, vertexCount);
                 });
             }
 
@@ -198,7 +159,6 @@ namespace Triturbo.FaceBlendShapeFix
                 output = Object.Instantiate(source);
                 output.name = source.name;
                 output.ClearBlendShapes();
-                var frame = scratch.Frame ??= new Deltas(vertexCount);
                 for (int shape = 0; shape < shapeCount; shape++)
                 {
                     string name = source.GetBlendShapeName(shape);
@@ -248,17 +208,16 @@ namespace Triturbo.FaceBlendShapeFix
         }
 
         private static Deltas AccumulateTarget(
-            BlendShapeFixPlan.StageTarget target,
-            Dictionary<int, float> weights,
+            int target,
+            Dictionary<int, List<(int Source, float Width, Vector2 Sides)>> evaluated,
             Dictionary<int, SparseSourceShape> sourceCache,
             Dictionary<float, SideMask> maskCache,
             int vertexCount)
         {
             Deltas correction = null;
-            foreach (var (index, smoothWidth, sides, inverse) in target.Entries)
+            if (!evaluated.TryGetValue(target, out var entries)) return null;
+            foreach (var (index, smoothWidth, sides) in entries)
             {
-                float intensity = inverse ? -weights[index] : 100f;
-                if (Mathf.Approximately(intensity, 0f)) continue;
                 if (!sourceCache.TryGetValue(index, out var src) || src.Indices.Length == 0) continue;
 
                 correction ??= new Deltas(vertexCount);
@@ -271,11 +230,10 @@ namespace Triturbo.FaceBlendShapeFix
                 var st = src.Tangents;
                 int len = indices.Length;
                 float left = sides.x, right = sides.y;
-                float scaleFactor = intensity / 100f;
 
                 if (left == right)
                 {
-                    float multiplier = left * scaleFactor;
+                    float multiplier = left;
                     for (int k = 0; k < len; k++)
                     {
                         int idx = indices[k];
@@ -292,7 +250,7 @@ namespace Triturbo.FaceBlendShapeFix
                     for (int k = 0; k < len; k++)
                     {
                         int idx = indices[k];
-                        float multiplier = (left * maskL[idx] + right * maskR[idx]) * scaleFactor;
+                        float multiplier = left * maskL[idx] + right * maskR[idx];
                         cv[idx] += sv[k] * multiplier;
                         cn[idx] += sn[k] * multiplier;
                         ct[idx] += st[k] * multiplier;
@@ -339,14 +297,13 @@ namespace Triturbo.FaceBlendShapeFix
             IReadOnlyDictionary<string, BlendShapeDefinition> definitions, out float left, out float right)
         {
             var data = entry;
-            if (inverse && definitions != null && entry != null)
+            if (inverse && entry != null)
             {
                 string name = entry.m_TargetShapeName;
-                if (name == target.m_TargetShapeName) data = null;
-                else if (name != null && definitions.TryGetValue(name, out var definition))
+                if (name == target.m_TargetShapeName || entry.IsProtected(definitions)) data = null;
+                else if (target.m_UseGlobalDefinitions && name != null && definitions != null && definitions.TryGetValue(name, out var definition))
                 {
-                    if (definition.m_Protected) data = null;
-                    else if (target.m_UseGlobalDefinitions) data = definition.ResolveBlendData(target.m_TargetShapeType);
+                    data = definition.ResolveBlendData(target.m_TargetShapeType);
                 }
             }
             return TryGetEffectiveWeights(data, out left, out right);

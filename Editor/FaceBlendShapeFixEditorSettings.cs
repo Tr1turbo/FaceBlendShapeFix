@@ -72,7 +72,7 @@ namespace Triturbo.FaceBlendShapeFix
 
         internal static bool DefinitionThumbnailShowHeatmap
         {
-            get => EditorPrefs.GetBool(DefinitionThumbnailShowHeatmapPrefKey, false);
+            get => EditorPrefs.GetBool(DefinitionThumbnailShowHeatmapPrefKey, true);
             set => EditorPrefs.SetBool(DefinitionThumbnailShowHeatmapPrefKey, value);
         }
 

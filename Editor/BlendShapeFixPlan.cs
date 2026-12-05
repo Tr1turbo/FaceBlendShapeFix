@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using Triturbo.FaceBlendShapeFix.Runtime;
 using UnityEngine;
 
@@ -15,117 +17,115 @@ namespace Triturbo.FaceBlendShapeFix
 
         internal sealed class Target
         {
-            public float BaseScale = 1f;
-            public readonly Dictionary<(int Source, float Width), Coefficients> Terms = new();
-        }
-
-        // Ordered stages preserve float operation order and reads of a source shape
-        // already modified by a previous component when materializing the mesh.
-        internal sealed class StageTarget
-        {
             public float Scale;
             public readonly List<(int Source, float Width, Vector2 Sides, bool Inverse)> Entries = new();
         }
 
-        internal readonly List<Dictionary<int, StageTarget>> Stages = new();
+        internal readonly Dictionary<int, Target> Targets = new();
         internal readonly Dictionary<int, float> Weights = new();
 
-        internal static BlendShapeFixPlan Resolve(Mesh sourceMesh, SkinnedMeshRenderer weightSource,
-            IReadOnlyList<FaceBlendShapeFixComponent> components,
-            IReadOnlyDictionary<FaceBlendShapeFixComponent, string> excludedTargetNames = null,
-            ISet<int> onlyTargetIndices = null, Dictionary<int, float> inverseSourceWeights = null)
+        internal static readonly BlendShapeFixPlan Empty = new();
+
+        internal static IEnumerable<IGrouping<SkinnedMeshRenderer, FaceBlendShapeFixComponent>> GroupComponents(
+            IEnumerable<(SkinnedMeshRenderer Renderer, FaceBlendShapeFixComponent Component)> ordered) =>
+            ordered.Where(item => item.Renderer).GroupBy(item => item.Renderer, item => item.Component);
+
+        internal static BlendShapeFixPlan Resolve(Mesh sourceMesh, SkinnedMeshRenderer renderer,
+            IReadOnlyList<FaceBlendShapeFixComponent> components, ISet<int> onlyTargetIndices = null,
+            List<(string Shape, List<FaceBlendShapeFixComponent> Overridden, FaceBlendShapeFixComponent Winner)> conflicts = null)
+        {
+            var mesh = renderer ? renderer.sharedMesh : null;
+            return Resolve(sourceMesh, (index, name) =>
+            {
+                int mapped = mesh == sourceMesh ? index : mesh ? mesh.GetBlendShapeIndex(name) : -1;
+                return mapped >= 0 ? renderer.GetBlendShapeWeight(mapped) : (float?)null;
+            }, components, onlyTargetIndices, conflicts);
+        }
+
+        internal static BlendShapeFixPlan Resolve(Mesh sourceMesh, Func<int, string, float?> lookup,
+            IReadOnlyList<FaceBlendShapeFixComponent> components, ISet<int> onlyTargetIndices = null,
+            List<(string Shape, List<FaceBlendShapeFixComponent> Overridden, FaceBlendShapeFixComponent Winner)> conflicts = null)
         {
             var plan = new BlendShapeFixPlan();
-            if (!sourceMesh || !weightSource || components == null || sourceMesh.vertexCount == 0) return plan;
-            var weightMesh = weightSource.sharedMesh;
+            if (!sourceMesh || sourceMesh.vertexCount == 0) return plan;
+            var owners = new Dictionary<int, (FaceBlendShapeFixComponent Component, TargetShape Target)>();
+            var overriddenByTarget = conflicts != null ? new Dictionary<int, (string Shape, List<FaceBlendShapeFixComponent> List)>() : null;
             foreach (var component in components)
             {
                 if (!component || component.m_TargetShapes == null) continue;
-                string excluded = null;
-                excludedTargetNames?.TryGetValue(component, out excluded);
-                var definitions = MeshBlendShapeProcessor.BuildDefinitionLookup(component.m_BlendShapeDefinitions);
-                var stage = new Dictionary<int, StageTarget>();
                 foreach (var target in component.m_TargetShapes)
                 {
-                    string name = target?.m_TargetShapeName;
-                    if (string.IsNullOrEmpty(name) || name == excluded) continue;
+                    var name = target?.m_TargetShapeName;
+                    if (string.IsNullOrEmpty(name)) continue;
                     int index = sourceMesh.GetBlendShapeIndex(name);
-                    if (index < 0 || stage.ContainsKey(index) || onlyTargetIndices?.Contains(index) == false) continue;
-                    var step = new StageTarget { Scale = target.m_Weight };
-                    stage.Add(index, step);
-                    AddEntries(target.m_BlendData, true);
-                    AddEntries(target.m_AdditiveBlendData, false);
-
-                    void AddEntries(BlendData[] entries, bool inverse)
+                    if (index < 0 || onlyTargetIndices?.Contains(index) == false) continue;
+                    if (owners.TryGetValue(index, out var previous))
                     {
-                        if (entries == null) return;
-                        foreach (var entry in entries)
+                        if (ReferenceEquals(previous.Component, component)) continue;
+                        if (overriddenByTarget != null)
                         {
-                            if (string.IsNullOrEmpty(entry?.m_TargetShapeName) ||
-                                !MeshBlendShapeProcessor.TryResolveWeights(target, entry, inverse, definitions,
-                                    out float left, out float right)) continue;
-                            int source = sourceMesh.GetBlendShapeIndex(entry.m_TargetShapeName);
-                            if (source < 0 || sourceMesh.GetBlendShapeFrameCount(source) == 0) continue;
-                            var sides = new Vector2(left, right);
-                            if (inverse)
+                            if (!overriddenByTarget.TryGetValue(index, out var record))
                             {
-                                int wi = weightMesh ? weightMesh.GetBlendShapeIndex(entry.m_TargetShapeName) : -1;
-                                if (wi < 0) continue;
-                                float weight = weightSource.GetBlendShapeWeight(wi);
-                                plan.Weights[source] = weight;
-                                if (inverseSourceWeights != null) inverseSourceWeights[wi] = weight;
+                                record = (name, new List<FaceBlendShapeFixComponent>());
+                                overriddenByTarget.Add(index, record);
                             }
-                            step.Entries.Add((source, component.m_SmoothWidth, sides, inverse));
+                            record.List.Add(previous.Component);
                         }
                     }
+                    owners[index] = (component, target);
                 }
-                if (stage.Count > 0) plan.Stages.Add(stage);
+            }
+            if (overriddenByTarget != null)
+                foreach (var (index, record) in overriddenByTarget)
+                    conflicts.Add((record.Shape, record.List, owners[index].Component));
+            var definitionsByOwner = owners.Values.Select(o => o.Component).Distinct().ToDictionary(
+                c => c, c => MeshBlendShapeProcessor.BuildDefinitionLookup(c.m_BlendShapeDefinitions));
+            foreach (var (index, owner) in owners)
+            {
+                var (component, target) = owner;
+                var definitions = definitionsByOwner[component];
+                var step = new Target { Scale = target.m_Weight };
+                plan.Targets.Add(index, step);
+                AddEntries(target.m_BlendData, true);
+                AddEntries(target.m_AdditiveBlendData, false);
+
+                void AddEntries(BlendData[] entries, bool inverse)
+                {
+                    if (entries == null) return;
+                    foreach (var entry in entries)
+                    {
+                        if (string.IsNullOrEmpty(entry?.m_TargetShapeName) ||
+                            !MeshBlendShapeProcessor.TryResolveWeights(target, entry, inverse, definitions,
+                                out float left, out float right)) continue;
+                        int source = sourceMesh.GetBlendShapeIndex(entry.m_TargetShapeName);
+                        if (source < 0 || sourceMesh.GetBlendShapeFrameCount(source) == 0) continue;
+                        var sides = new Vector2(left, right);
+                        if (inverse && !plan.Weights.ContainsKey(source))
+                        {
+                            var weight = lookup(source, entry.m_TargetShapeName);
+                            if (!weight.HasValue) continue;
+                            plan.Weights[source] = weight.Value;
+                        }
+                        step.Entries.Add((source, left == right ? 0f : component.m_SmoothWidth, sides, inverse));
+                    }
+                }
             }
             return plan;
         }
 
         internal Dictionary<(int Target, int Source, float Width), Coefficients> CompensateTerms()
         {
-            var targets = new Dictionary<int, Target>();
-            foreach (var stage in Stages)
+            var terms = new Dictionary<(int Target, int Source, float Width), Coefficients>();
+            foreach (var (index, target) in Targets)
             {
-                foreach (var (index, step) in stage)
+                foreach (var entry in target.Entries)
                 {
-                    if (!targets.TryGetValue(index, out var recipe))
-                        targets.Add(index, recipe = new Target());
-                    recipe.BaseScale *= step.Scale;
-                    if (step.Scale != 1f)
-                    {
-                        foreach (var key in new List<(int, float)>(recipe.Terms.Keys))
-                        {
-                            var coefficients = recipe.Terms[key];
-                            coefficients.Constant *= step.Scale;
-                            coefficients.Inverse *= step.Scale;
-                            recipe.Terms[key] = coefficients;
-                        }
-                    }
-
-                    foreach (var entry in step.Entries)
-                    {
-                        var key = (entry.Source, entry.Width);
-                        recipe.Terms.TryGetValue(key, out var coefficients);
-                        if (entry.Inverse) coefficients.Inverse += entry.Sides;
-                        else coefficients.Constant += entry.Sides;
-                        recipe.Terms[key] = coefficients;
-                    }
+                    var key = (index, entry.Source, entry.Width);
+                    terms.TryGetValue(key, out var coefficients);
+                    if (entry.Inverse) coefficients.Inverse += entry.Sides;
+                    else coefficients.Constant += entry.Sides;
+                    terms[key] = coefficients;
                 }
-            }
-
-            var terms = new Dictionary<(int, int, float), Coefficients>();
-            foreach (var pair in targets)
-            {
-                foreach (var term in pair.Value.Terms)
-                    terms.Add((pair.Key, term.Key.Source, term.Key.Width), term.Value);
-                if (pair.Value.BaseScale == 1f) continue;
-                var key = (pair.Key, pair.Key, 0f);
-                terms.TryGetValue(key, out var coefficient);
-                coefficient.Constant += Vector2.one * (pair.Value.BaseScale - 1f);
-                terms[key] = coefficient;
             }
             return terms;
         }

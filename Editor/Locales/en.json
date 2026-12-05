@@ -1,4 +1,8 @@
 {
+    "build.duplicate_target_shape": "Multiple components correct the same BlendShape",
+    "build.duplicate_target_shape:description": "For {0} on {1}, {3} overrides the correction from {2}.",
+    "editor.eye_pair.revert": "Revert both eye weights",
+    "editor.eye_pair.apply": "Apply both eye weights to prefab",
     "language.name": "English",
 
     "editor.settings": "Settings",

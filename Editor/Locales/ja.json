@@ -1,4 +1,8 @@
 {
+    "build.duplicate_target_shape": "複数のコンポーネントが同じ BlendShape を補正しています",
+    "build.duplicate_target_shape:description": "{1} の {0} には、{2} の設定を上書きして {3} の補正を適用します。",
+    "editor.eye_pair.revert": "両目のウェイトを元に戻す",
+    "editor.eye_pair.apply": "両目のウェイトをプレハブに適用",
     "language.name": "日本語",
 
     "editor.settings": "設定",
