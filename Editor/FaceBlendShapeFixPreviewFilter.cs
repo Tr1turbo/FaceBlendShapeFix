@@ -87,6 +87,8 @@ namespace Triturbo.FaceBlendShapeFix
         private readonly PublishedValue<int> _settleVersion = new(0);
         private SkinnedMeshRenderer _originalRenderer;
         private Mesh _sourceMesh, _staticBakedMesh, _workingMesh;
+        private ComputeContext _sourceMeshMonitor;
+        private int _sourceDirtyCount;
         private BlendShapeFixPlan _bakedPlan;
         private Dictionary<(int Target, int Source, float Width), BlendShapeFixPlan.Coefficients> _bakedTerms;
         private bool _bakedPassive, _firstFrameAfterRefresh, _refreshQueued, _lastClampWeights;
@@ -133,7 +135,7 @@ namespace Triturbo.FaceBlendShapeFix
                 return Task.FromResult<IRenderFilterNode>(this);
             }
             if (_explicitWeights.Count != 0) WhatChanged |= RenderAspects.Shapes;
-            bool meshChanged = !ReferenceEquals(incoming, _sourceMesh) || (updatedAspects & RenderAspects.Mesh) != 0;
+            bool meshChanged = HasSourceMeshChanged(incoming, updatedAspects);
             bool resetNeeded = meshChanged || _bakedPlan == null || passive != _bakedPassive;
             if (meshChanged) _scratch.Clear();
             if (resetNeeded || (updatedAspects & RenderAspects.Shapes) != 0) _liveWeights.Clear();
@@ -168,12 +170,24 @@ namespace Triturbo.FaceBlendShapeFix
             }
         }
 
+        private bool HasSourceMeshChanged(Mesh incoming, RenderAspects updatedAspects)
+        {
+            if (!ReferenceEquals(incoming, _sourceMesh)) return true;
+            if ((updatedAspects & RenderAspects.Mesh) == 0) return false;
+            if (!EditorUtility.IsPersistent(incoming)) return true;
+            return _sourceMeshMonitor == null || _sourceMeshMonitor.IsInvalidated ||
+                EditorUtility.GetDirtyCount(incoming) != _sourceDirtyCount;
+        }
+
         private void Rebase(Mesh source, BlendShapeFixPlan baselinePlan, bool passive)
         {
             var mesh = passive ? MeshBlendShapeProcessor.BakeCorrectedShapes(source, baselinePlan) : null;
             if (_workingMesh) Object.DestroyImmediate(_workingMesh);
             if (_staticBakedMesh) Object.DestroyImmediate(_staticBakedMesh);
             _sourceMesh = source;
+            _sourceMeshMonitor = new ComputeContext("FaceBlendShapeFix SourceMesh");
+            _sourceMeshMonitor.Observe(source);
+            _sourceDirtyCount = EditorUtility.GetDirtyCount(source);
             _staticBakedMesh = mesh;
             _workingMesh = null;
             _bakedPlan = baselinePlan;
@@ -519,6 +533,8 @@ namespace Triturbo.FaceBlendShapeFix
             if (_workingMesh) Object.DestroyImmediate(_workingMesh);
             if (_staticBakedMesh) Object.DestroyImmediate(_staticBakedMesh);
             _sourceMesh = _staticBakedMesh = _workingMesh = null;
+            _sourceMeshMonitor = null;
+            _sourceDirtyCount = 0;
             _bakedPlan = null;
             _bakedTerms = null;
             _originalRenderer = null;
