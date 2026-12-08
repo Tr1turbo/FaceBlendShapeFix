@@ -225,7 +225,7 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             }
             else
             {
-                isPreviewEnabled = _component.TargetRenderer != null && _component.isActiveAndEnabled;
+                isPreviewEnabled = _component.TargetRenderer != null && _component.enabled && _component.gameObject.activeInHierarchy;
             }
 
 

@@ -175,7 +175,11 @@ namespace Triturbo.FaceBlendShapeFix.Runtime
                 : null;
 
 
-        public bool IsPreviewEnable => Component?.TargetRenderer != null && Component.isActiveAndEnabled;
+        public bool IsPreviewEnable =>
+            Component != null &&
+            Component.TargetRenderer != null &&
+            Component.enabled &&
+            Component.gameObject.activeInHierarchy;
 
         public PreviewRequest(FaceBlendShapeFixComponent component, int targetIndex, float weight)
         {

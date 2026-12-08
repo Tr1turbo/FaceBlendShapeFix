@@ -14,7 +14,7 @@ namespace Triturbo.FaceBlendShapeFix
         protected override void Execute(BuildContext context)
         {
             var ordered = context.AvatarRootTransform.GetComponentsInChildren<FaceBlendShapeFixComponent>(true)
-                .Where(c => c && c.isActiveAndEnabled).Select(c => (c.TargetRenderer, c));
+                .Where(c => c && c.enabled && c.gameObject.activeInHierarchy).Select(c => (c.TargetRenderer, c));
             foreach (var group in BlendShapeFixPlan.GroupComponents(ordered))
             {
                 var renderer = group.Key;

@@ -165,8 +165,8 @@ namespace Triturbo.FaceBlendShapeFix.Inspector
             GUILayout.FlexibleSpace();
             GUILayout.EndHorizontal();
 
-            // Warning if GameObject is disabled
-            if (component != null && !component.isActiveAndEnabled)
+            // Warning if GameObject or component is disabled
+            if (component != null && (!component.enabled || !component.gameObject.activeInHierarchy))
             {
                 EditorGUILayout.HelpBox(L.Get("editor.warning.component_disabled"), MessageType.Warning);
             }
